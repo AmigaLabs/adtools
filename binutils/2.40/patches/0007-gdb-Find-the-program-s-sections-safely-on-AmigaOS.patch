@@ -1,0 +1,83 @@
+From fcf3cf9d85e9cfc65f5c3925a324d333cba41bb5 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:07:21 +0000
+Subject: [PATCH 7/8] gdb: Find the program's sections safely on AmigaOS
+
+- GetSectionTags() loads sections that aren't in memory unless GST_Load
+  is FALSE, and a copy of an ELF handle shares its section table with the
+  original.  So GDB loaded the debug sections into the running program's
+  table.  With that, the program's data was freed too early: clib4
+  programs crashed at their end, or took the system down.  The same
+  calls do that without GDB, too, and don't with GST_Load, FALSE.
+- Close the handle with CET_ReClose, as documented for OET_ElfHandle.
+- Compute the offsets from the address in the file.  osect->addr () is
+  the address of the last run, so from the second "run" on breakpoints
+  were written to the wrong place.
+- Do the same for "attach".  Without it there were no function names,
+  and breakpoints were written to the address in the file.
+---
+ gdb/ppc-amigaos-nat.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 1b38b3ad..fba60d0b 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -913,6 +913,14 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 	thread_info *thr = add_thread (this, inferior_ptid);
+ 	switch_to_thread (thr);
+ 
++	/* The program is loaded elsewhere than its file says */
++	if (task->tc_Node.ln_Type == NT_PROCESS && current_program_space->exec_bfd ())
++	{
++		BPTR seglist = IDOS->GetProcSegList ((struct Process *)task,GPSLF_CLI|GPSLF_SEG|GPSLF_RUN);
++		if (seglist)
++			ppc_amigaos_relocate_sections (get_exec_file (0),seglist);
++	}
++
+ 	if (from_tty)
+ 		gdb_printf ("Attached to task %p ('%s')\n", task, task->tc_Node.ln_Name ? task->tc_Node.ln_Name : "unknown");
+ 
+@@ -946,14 +954,20 @@ ppc_amigaos_relocate_sections (const char *exec_file,BPTR exec_seglist)
+ 					int osect_idx = osect - symfile->sections;
+ 					
+ 					void *address = IElf->GetSectionTags( exec_opendelf,
++						/* The handle shares its section table with the program.  Loading more
++						   sections there makes elf.library free the program's own ones when
++						   clib4 closes its handle, while the program is still running.  */
+ 						GST_SectionName, section->name,
++						GST_Load, FALSE,
+ 						TAG_DONE );
+ 						
+ 					if( address )
+ 					{
+ 						IExec->DebugPrintF ( string_printf (_("[GDB] On symfile_object relocated %d section '%s' from 0x%08lx to %p, size %ld, old offset: 0x%s\n"),section->index,section->name,section->vma,address,section->size,phex ( osect->addr(), sizeof (osect->addr()))).c_str());
+ 						
+-						offsets[ osect_idx ] = (CORE_ADDR)address - osect->addr();
++						/* From the address in the file, not from where the
++						   section was in an earlier run */
++						offsets[ osect_idx ] = (CORE_ADDR)address - bfd_section_vma (section);
+ 					}
+ 				}
+ 
+@@ -966,6 +980,7 @@ ppc_amigaos_relocate_sections (const char *exec_file,BPTR exec_seglist)
+ 
+ 					void *address = IElf->GetSectionTags( exec_opendelf,
+ 						GST_SectionName, section->name,
++						GST_Load, FALSE,
+ 						TAG_DONE );
+ 								
+ 					if( address )
+@@ -978,7 +993,8 @@ ppc_amigaos_relocate_sections (const char *exec_file,BPTR exec_seglist)
+ 			}
+ 
+ 			IElf->CloseElfTags( exec_opendelf,
+-				CET_FreeUnneeded,		TRUE,
++				/* For handles opened with OET_ElfHandle */
++				CET_ReClose,			TRUE,
+ 				TAG_DONE );
+ 		}
+ 	}
+-- 
+2.53.0
+
