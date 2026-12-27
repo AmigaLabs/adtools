@@ -1,0 +1,44 @@
+From f49c9821d7c607826f8e061959547268ee20836b Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:46:13 +0000
+Subject: [PATCH] c++: Don't replace the caller's arguments in a libcall
+
+A call through an interface gets the interface as its first argument.
+cp_build_function_call_vec () put the longer list into the caller's
+*params, and then released it.  The next list of arguments could get
+that memory, so a later, valid call was refused:
+
+  no matching function for call to 'K::K(K&, K&)'
+
+Keep the longer list in a variable of its own.  This is the change of
+pull request #67 for GCC 15.  Fixes #62 for GCC 13.
+---
+ gcc/cp/typeck.cc | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/gcc/cp/typeck.cc b/gcc/cp/typeck.cc
+index 07094f193700cd889fbc86f05f111b692ac89efa..e0b6f8ed5f106fcd93b09d0b7bc5e33c3414c653 100644
+--- a/gcc/cp/typeck.cc
++++ b/gcc/cp/typeck.cc
+@@ -4512,6 +4512,7 @@ cp_build_function_call_vec (tree function, vec<tree, va_gc> **params,
+   tree *argarray;
+   tree parm_types;
+   vec<tree, va_gc> *allocated = NULL;
++  vec<tree, va_gc> *self_params = NULL;
+   tree ret;
+ 
+   /* For Objective-C, convert any calls via a cast to OBJC_TYPE_REF
+@@ -4568,8 +4569,8 @@ cp_build_function_call_vec (tree function, vec<tree, va_gc> **params,
+ 				   build_pointer_type (TREE_TYPE
+ 						       (TREE_OPERAND (original, 0))),
+ 				   TREE_OPERAND (original, 0)));
+-	  allocated = new_params;
+-	  *params = allocated;
++	  self_params = new_params;
++	  params = &self_params;
+ 	}
+     }
+ 
+-- 
+2.53.0
+
