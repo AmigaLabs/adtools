@@ -1,7 +1,7 @@
 From cebb7b43497da8ea04c0a77578f05fdca892d341 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 14:51:09 +0100
-Subject: [PATCH 10/14] Initialize native AmigaOS thread state on first use
+Subject: [PATCH 10/15] Initialize native AmigaOS thread state on first use
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

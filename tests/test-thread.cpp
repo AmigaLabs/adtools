@@ -41,6 +41,24 @@ static void test_spurious_wake(bool timed) {
 		std::abort();
 }
 
+// The main task and each worker need a non-empty ID.
+static void test_thread_ids() {
+	const auto parent = std::this_thread::get_id();
+	if (parent == std::thread::id())
+		std::abort();
+
+	for (int i = 0; i < 40; ++i) {
+		std::thread::id observed;
+		std::thread worker([&] { observed = std::this_thread::get_id(); });
+		const auto expected = worker.get_id();
+		worker.join();
+		if (observed != expected || observed == parent ||
+		    observed == std::thread::id() || worker.joinable() ||
+		    std::this_thread::get_id() != parent)
+			std::abort();
+	}
+}
+
 // A failed self-join must leave the worker joinable by its parent.
 static void test_self_join() {
 	std::mutex mutex;
@@ -80,6 +98,7 @@ int main(int argc, char **) {
 	test_spurious_wake(false);
 	test_spurious_wake(true);
 	test_self_join();
+	test_thread_ids();
 
 	std::thread t1(call_from_thread);
 	std::cout << "Start join" << std::endl;
