@@ -1,0 +1,53 @@
+From fdf323f860db8fe3400d6f816caa59036b1777b1 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 18:50:32 +0100
+Subject: [PATCH 20/21] AmigaOS 4: keep static C++ links static in the cross
+ driver
+
+Select the default link mode by target, including on Linux hosts.
+Switch to dynamic mode for -use-dynld and -shared. Without those
+options -static-libstdc++ must not pass -Bdynamic before libgcc
+and libc. That lost hidden register helpers at -Os and could add
+a runtime dependency on libc.so.
+---
+ gcc/cp/g++spec.cc | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/gcc/cp/g++spec.cc b/gcc/cp/g++spec.cc
+index 87bf9a72531c63d70f1dff97621d9bc00af56b63..c26b9864f7c415618949dc7d10fbd338320b0944 100644
+--- a/gcc/cp/g++spec.cc
++++ b/gcc/cp/g++spec.cc
+@@ -132,13 +132,13 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
+   bool need_experimental = false;
+ 
+   /* Whether to also compile module std.  */
+   bool std_module = false;
+ 
+   /* True if we saw -static.  Default to static on AmigaOS.  */
+-#ifdef __amigaos4__
++#ifdef TARGET_AMIGAOS
+   int static_link = 1;
+ #else
+   int static_link = 0;
+ #endif
+ 
+   /* True if we should add -shared-libgcc to the command-line.  */
+@@ -232,12 +232,15 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
+ 	  break;
+ 
+ 	case OPT_static:
+ 	  static_link = 1;
+ 	  break;
+ 
++#ifdef TARGET_AMIGAOS
++	case OPT_use_dynld:
++#endif
+ 	case OPT_shared:
+ 	  static_link = 0;
+ 	  break;
+ 
+ 	case OPT_static_libgcc:
+ 	  shared_libgcc = 0;
+-- 
+2.55.0
+

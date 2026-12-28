@@ -1,7 +1,7 @@
 From de2cbffb7069abeebaab742a3fd8026a04ea87dd Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 14:10:58 +0100
-Subject: [PATCH 07/19] Emit AmigaOS 4 BREL relocations and preserve LR in
+Subject: [PATCH 07/21] Emit AmigaOS 4 BREL relocations and preserve LR in
  baserel_restore functions
 
 Adapt the AmigaPorts rs6000 address patterns to the adtools backend. The old UNSPEC_TOCREL crashed at -O0 and optimized loads and stores could use absolute addresses. Keep the link register save in the prologue since the call to __baserel_get_addr is invisible to separate shrink wrapping.
