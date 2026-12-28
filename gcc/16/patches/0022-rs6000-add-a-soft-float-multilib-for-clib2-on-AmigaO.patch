@@ -1,0 +1,47 @@
+From 35dc9163d430c8f8240197f8393d75fc5cd1a15e Mon Sep 17 00:00:00 2001
+From: Stefan Reinauer <stefan.reinauer@coreboot.org>
+Date: Sun, 1 Nov 2026 00:30:34 -0700
+Subject: [PATCH 22/22] rs6000: add a soft float multilib for clib2 on AmigaOS
+ 4
+
+-msoft-float couldn't link anything that used a double: libgcc is built
+for hard float, so even its soft float routines take their arguments in
+FPRs, and the linker refuses to mix them. libstdc++ had the same
+problem.
+
+clib2 has soft float libraries now, so build libgcc and libstdc++ for
+them too. newlib and clib4 have none, so they stay without.
+
+Backport of https://github.com/AmigaPorts/gcc/commit/bc3da4265c1319cf946136cb8e57b2e43638bc7f
+---
+ gcc/config/rs6000/t-amigaos | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/gcc/config/rs6000/t-amigaos b/gcc/config/rs6000/t-amigaos
+index e5c651da4d2616fde3613671320f9cac3e35bca0..a8cdfa63bfbf15efaa33ba037bd3df91489efb60 100644
+--- a/gcc/config/rs6000/t-amigaos
++++ b/gcc/config/rs6000/t-amigaos
+@@ -9,15 +9,15 @@ LIMITS_H_TEST = true
+ 
+ # Override defaults.
+ # FIXME: This is only correct when building a native version natively.
+ NATIVE_SYSTEM_HEADER_DIR=/gcc/include
+ #OTHER_FIXINCLUDES_DIRS=${gcc_tooldir}/include
+ 
+-# Build the libraries for both newlib, clib2 and clib4
+-# We do not build soft float flavours as none of the
+-# libs support soft floats
+-MULTILIB_OPTIONS = mcrt=newlib/mcrt=clib2/mcrt=clib4
+-MULTILIB_DIRNAMES = newlib clib2 clib4
++# Build the libraries for both newlib, clib2 and clib4.
++# Only clib2 has soft float libraries, so that is the only soft float flavour.
++MULTILIB_OPTIONS = mcrt=newlib/mcrt=clib2/mcrt=clib4 msoft-float
++MULTILIB_DIRNAMES = newlib clib2 clib4 soft-float
++MULTILIB_EXCEPTIONS = msoft-float mcrt=newlib/msoft-float mcrt=clib4/msoft-float
+ #MULTILIB_REUSE = =mcrt=newlib
+ 
+ # The thread-safe clib2 variant uses the same GCC runtime.
+ MULTILIB_MATCHES += mcrt?clib2=mcrt?clib2-ts
+-- 
+2.55.0
+

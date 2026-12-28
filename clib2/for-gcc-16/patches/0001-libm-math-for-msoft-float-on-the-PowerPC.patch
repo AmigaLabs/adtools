@@ -1,0 +1,98 @@
+From 3d2e687e8f6d42616af5a2415825cb4754514851 Mon Sep 17 00:00:00 2001
+From: Stefan Reinauer <stefan.reinauer@coreboot.org>
+Date: Sun, 1 Nov 2026 00:01:00 -0700
+Subject: [PATCH] libm: math for -msoft-float on the PowerPC
+
+The soft-float libm had no math at all, nor strtod() or floating point
+in printf(), so linking anything that used them failed. libstdc++ needs
+strtod().
+
+Build it with the same sources as the other libraries, which are plain
+C except for fabs(). That one would have put an FPU instruction in the
+library, so use the builtin, which also gets the sign of -0.0 right
+where the old fallback did not.
+
+Backport of https://github.com/AmigaPorts/clib2/commit/d934a6450dc488952fa6a6f8731f4696ae631668
+---
+ library/libm.gmk    |  4 ++--
+ library/math_fabs.c | 11 ++---------
+ 2 files changed, 4 insertions(+), 11 deletions(-)
+
+diff --git a/library/libm.gmk b/library/libm.gmk
+index 464904ff74f4dac0a72c1ef8f9da03d9b7ed38ec..c4fd05d7640a4e657eed76dc2728145c5be1f5e3 100644
+--- a/library/libm.gmk
++++ b/library/libm.gmk
+@@ -326,13 +326,13 @@ obj.threadsafe/baserel/libm/m.lib_rev.o : m.lib_rev.c m.lib_rev.h
+ ##############################################################################
+ 
+ obj/libm/%.o : CFLAGS += $(LARGEDATA) -DPPC_FLOATING_POINT_SUPPORT
+ obj/libm/%.o : %.c
+ 	@$(COMPILE)
+ 
+-obj/soft-float/libm/%.o : CFLAGS += $(SOFTFLOAT)
++obj/soft-float/libm/%.o : CFLAGS += $(SOFTFLOAT) -DPPC_FLOATING_POINT_SUPPORT
+ obj/soft-float/libm/%.o : %.c
+ 	@$(COMPILE)
+ 
+ obj/small-data/libm/%.o : CFLAGS += $(SMALLDATA) -DPPC_FLOATING_POINT_SUPPORT
+ obj/small-data/libm/%.o : %.c
+ 	@$(COMPILE)
+@@ -342,13 +342,13 @@ obj/baserel/libm/%.o : %.c
+ 	@$(COMPILE)
+ 
+ obj.threadsafe/libm/%.o : CFLAGS += $(THREADSAFE) $(LARGEDATA) -DPPC_FLOATING_POINT_SUPPORT
+ obj.threadsafe/libm/%.o : %.c
+ 	@$(COMPILE)
+ 
+-obj.threadsafe/soft-float/libm/%.o : CFLAGS += $(THREADSAFE) $(SOFTFLOAT)
++obj.threadsafe/soft-float/libm/%.o : CFLAGS += $(THREADSAFE) $(SOFTFLOAT) -DPPC_FLOATING_POINT_SUPPORT
+ obj.threadsafe/soft-float/libm/%.o : %.c
+ 	@$(COMPILE)
+ 
+ obj.threadsafe/small-data/libm/%.o : CFLAGS += $(THREADSAFE) $(SMALLDATA) -DPPC_FLOATING_POINT_SUPPORT
+ obj.threadsafe/small-data/libm/%.o : %.c
+ 	@$(COMPILE)
+diff --git a/library/math_fabs.c b/library/math_fabs.c
+index a5ec1fc8a142c1374480769cf4237260407b7d4d..e81a421485fa431d86c1015b6fc1ace628c2e402 100644
+--- a/library/math_fabs.c
++++ b/library/math_fabs.c
+@@ -127,13 +127,13 @@ __fabs(double x)
+ /****************************************************************************/
+ 
+ #if defined(__PPC__)
+ 
+ /****************************************************************************/
+ 
+-#if defined(PPC_FLOATING_POINT_SUPPORT)
++#if defined(PPC_FLOATING_POINT_SUPPORT) && !defined(_SOFT_FLOAT)
+ 
+ /****************************************************************************/
+ 
+ INLINE STATIC double
+ __fabs(double x)
+ {
+@@ -153,20 +153,13 @@ __fabs(double x)
+ 
+ /****************************************************************************/
+ 
+ INLINE STATIC const double
+ __fabs(double x)
+ {
+-	double res;
+-
+-	if(x < 0)
+-		res = (-x);
+-	else
+-		res = x;
+-
+-	return res;
++	return __builtin_fabs(x);
+ }
+ 
+ /****************************************************************************/
+ 
+ #endif /* PPC_FLOATING_POINT_SUPPORT */
+ 
+-- 
+2.55.0
+

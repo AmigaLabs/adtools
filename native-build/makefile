@@ -15,7 +15,8 @@ CROSS_IS_PRESENT?=0
 #  make CROSS_IS_PRESENT=1
 #
 # ===
-CLIB2_SHA1?=1a42c693e03881f6f969c43ab36ce20d2569751d
+CLIB2_DEFAULT=1a42c693e03881f6f969c43ab36ce20d2569751d
+CLIB2_SHA1?=$(CLIB2_DEFAULT)
 # Optional (DEFAULT 1a42c693e03881f6f969c43ab36ce20d2569751d)
 # Define CLIB2_SHA1 to be the value of the branch or commit to use for clib2
 # ===
@@ -93,7 +94,16 @@ CLIB4_DIR=downloads/clib4/
 CLIB4_RELEASE_ARCHIVE_NAME=adtools-os4-clib4-$(DIST_VERSION).lha
 
 CLIB2_URL=https://github.com/sodero/clib2
-CLIB2_DIR=downloads/clib2/library/
+CLIB2_SRC=downloads/clib2
+# The pinned clib2 omits math and strtod from its soft-float libm.
+# Keep the original checkout for older compilers and CLIB2_SHA1 overrides.
+ifeq ($(GCC_MAJOR_VERSION),16)
+ifeq ($(CLIB2_SHA1),$(CLIB2_DEFAULT))
+CLIB2_PATCHES=$(wildcard ../clib2/for-gcc-16/patches/*.patch)
+CLIB2_SRC=downloads/clib2-$(GCC_VERSION)
+endif
+endif
+CLIB2_DIR=$(CLIB2_SRC)/library/
 CLIB2_RELEASE_ARCHIVE_NAME=adtools-os4-clib2-$(DIST_VERSION).lha
 
 CROSS_PREFIX?=$(ROOT_DIR)/root-cross
@@ -274,7 +284,12 @@ clib4-cross-done-$(GCC_VERSION): $(CLIB_CROSS_DONE_DEPENDENCY) includes-done
 	touch $@
 endif
 
-clib2-cross-done-$(GCC_VERSION): $(CLIB_CROSS_DONE_DEPENDENCY)
+clib2-cross-done-$(GCC_VERSION): $(CLIB_CROSS_DONE_DEPENDENCY) $(CLIB2_PATCHES)
+ifneq ($(CLIB2_PATCHES),)
+	mkdir -p $(CLIB2_SRC)
+	git -C downloads/clib2 archive $(CLIB2_SHA1) | tar -xm -C $(CLIB2_SRC)
+	cd .. && git apply --directory=native-build/$(CLIB2_SRC) $(abspath $(CLIB2_PATCHES))
+endif
 # Build clib using xgcc that have just been built
 	$(MAKE) -C $(CLIB2_DIR) -f GNUmakefile.os4 \
 		CC="$(XGCC_CC) -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration" \

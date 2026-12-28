@@ -1,7 +1,7 @@
 From 0f2c120ae76a8219af9c3c67a2b3995d69522e5a Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 18:00:09 +0100
-Subject: [PATCH 18/21] AmigaOS 4: resolve register helpers in dynamic C and
+Subject: [PATCH 18/22] AmigaOS 4: resolve register helpers in dynamic C and
  C++ links
 
 PowerPC register save and restore helpers have hidden visibility and

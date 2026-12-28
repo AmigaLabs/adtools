@@ -1,7 +1,7 @@
 From 906c287667391826eacf4e0d475353598a02da6d Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 13:47:37 +0100
-Subject: [PATCH 04/21] Carry forward the GCC 16 AmigaOS SDK and calling
+Subject: [PATCH 04/22] Carry forward the GCC 16 AmigaOS SDK and calling
  convention fixes
 
 Port AmigaPorts/gcc changes 18cc3b416, 8aba3a404, f126a88fe, 0f8b30e1e and 4b8de23ff for linear arguments, Objective-C BOOL, relocatable SDKs and std::strtold. Include the small PIC and sanitizer diagnostics by Stefan Reinauer (480aaf991) and the Newlib strtold fix based on the earlier port by rjd.

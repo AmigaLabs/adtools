@@ -1,7 +1,7 @@
 From 7a10faf800b10598533012f5b474502a5da2ba9d Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 13:51:27 +0100
-Subject: [PATCH 05/21] Build the clib4 pthread runtime selected by
+Subject: [PATCH 05/22] Build the clib4 pthread runtime selected by
  -athread=pthread
 
 Port the AmigaPorts/gcc AmigaOS 4 thread backends from fc80ca0c5. Use the actual object name, link libpthread and provide room for clib4 condition variables. Use the single-thread call_once implementation and let g++ supply the native model when none was selected.
