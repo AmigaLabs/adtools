@@ -1,7 +1,7 @@
 From 700d4c668dac6b200c9fb7904c22ec7d2cd5cead Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 13:45:15 +0100
-Subject: [PATCH 1/6] Port the AmigaOS 4 native and cross compiler to GCC 16.2
+Subject: [PATCH 1/7] Port the AmigaOS 4 native and cross compiler to GCC 16.2
 
 Rebase the adtools GCC 15 port by Georgios Sokianos and the adtools contributors onto releases/gcc-16.2.0. Use the GCC 16 target-specific attribute documentation layout from AmigaPorts. Keep _Static_warning in the C front end where it is registered.
 ---
