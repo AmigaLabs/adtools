@@ -1,0 +1,111 @@
+From 9bbffb5346432a9621b9d9ca2a936c1a275c1333 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 18:42:19 +0100
+Subject: [PATCH 19/19] diagnostics: guard the SARIF socket sink when building
+ native GCC
+
+The AmigaOS 4 SDK has no sys/un.h. Honor the existing HAVE_AF_UNIX
+probe for the socket headers, implementation and initialization.
+The regular SARIF file sink is independent of local sockets.
+
+Backport AmigaPorts/gcc commits fe09ed04548c and 9519cff84763.
+---
+ gcc/diagnostics/sarif-sink.cc | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/gcc/diagnostics/sarif-sink.cc b/gcc/diagnostics/sarif-sink.cc
+index 1e25b459c645f500c3a59e821414487c19043a78..21692815e080c7a4201ecc79b0199405abd1b732 100644
+--- a/gcc/diagnostics/sarif-sink.cc
++++ b/gcc/diagnostics/sarif-sink.cc
+@@ -17,25 +17,27 @@ for more details.
+ You should have received a copy of the GNU General Public License
+ along with GCC; see the file COPYING3.  If not see
+ <http://www.gnu.org/licenses/>.  */
+ 
+ #include "config.h"
+ 
++#if HAVE_AF_UNIX
+ #ifdef __MINGW32__
+ #include <winsock2.h>
+ #ifdef HAVE_AFUNIX_H
+ #include <afunix.h>
+ #else
+ struct sockaddr_un {
+   ADDRESS_FAMILY sun_family;
+   char sun_path[108];
+ };
+ #endif
+ #else
+-#include <sys/un.h>
+ #include <sys/socket.h>
++#include <sys/un.h>
++#endif
+ #endif
+ 
+ #define INCLUDE_LIST
+ #define INCLUDE_MAP
+ #define INCLUDE_STRING
+ #define INCLUDE_VECTOR
+@@ -4181,12 +4183,14 @@ public:
+   }
+ 
+ private:
+   output_file m_output_file;
+ };
+ 
++#if HAVE_AF_UNIX
++
+ class unique_fd
+ {
+ public:
+   unique_fd () : m_ival (-1) {}
+   explicit unique_fd (int ival) : m_ival (ival) {}
+   unique_fd (const unique_fd &) = delete;
+@@ -4296,12 +4300,14 @@ private:
+     free (buf);
+   }
+ 
+   unique_fd m_fd;
+ };
+ 
++#endif /* HAVE_AF_UNIX */
++
+ /* Print the start of an embedded link to PP, as per 3.11.6.  */
+ 
+ static void
+ sarif_begin_embedded_link (pretty_printer *pp)
+ {
+   pp_character (pp, '[');
+@@ -4624,12 +4630,13 @@ sarif_generation_options::dump (FILE *outfile, int indent) const
+   DIAGNOSTICS_DUMPING_EMIT_BOOL_FIELD (m_state_graph);
+ }
+ 
+ void
+ maybe_open_sarif_sink_for_socket (context &dc)
+ {
++#if HAVE_AF_UNIX
+   gcc_assert (line_table);
+ 
+   const char * const env_var_name = "EXPERIMENTAL_SARIF_SOCKET";
+   const char * const socket_name = getenv (env_var_name);
+   if (!socket_name)
+     return;
+@@ -4660,12 +4667,15 @@ maybe_open_sarif_sink_for_socket (context &dc)
+      line_table,
+      std::make_unique <sarif_serialization_format_json> (true),
+      sarif_gen_opts,
+      std::move (sfd));
+   sink_->update_printer ();
+   dc.add_sink (std::move (sink_));
++#else
++  (void)dc;
++#endif
+ }
+ 
+ #if CHECKING_P
+ 
+ namespace selftest {
+ 
+-- 
+2.55.0
+

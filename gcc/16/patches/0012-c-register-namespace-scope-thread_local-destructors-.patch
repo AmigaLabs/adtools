@@ -1,7 +1,7 @@
 From 08e4d87eb00f1322a7491947cca70ab969603797 Mon Sep 17 00:00:00 2001
 From: Bernie Innocenti <bernie@codewiz.org>
 Date: Wed, 4 Nov 2026 16:56:39 +0900
-Subject: [PATCH 12/18] c++: register namespace-scope thread_local destructors
+Subject: [PATCH 12/19] c++: register namespace-scope thread_local destructors
  without __cxa_atexit
 
 They went to neither __cxa_thread_atexit nor the static destructors, so
