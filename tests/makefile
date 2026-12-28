@@ -12,6 +12,7 @@ TESTS = \
 	test-lineartags.o \
 	test-std-string \
 	test-thread \
+	test-thread-exit \
 	test-wchar \
 	test-pthread-option
 
@@ -36,6 +37,11 @@ test-thread: test-thread.cpp
 
 test-thread-direct: test-thread.cpp ../gcc/repo/libgcc/gthr-amigaos-native.c
 	$(CPP) test-thread.cpp ../gcc/repo/libgcc/gthr-amigaos-native.c -ggdb -ffunction-sections -fdata-sections -Wl,--gc-sections -std=c++11 -o $@
+
+# Fails, hangs or crashes without the patch "Clean up thread-specific data when an
+# AmigaOS thread ends". Add for instance -mcrt=clib4 to CPP for another library.
+test-thread-exit: test-thread-exit.cpp
+	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
 
 test-wchar: test-wchar.cpp
 	$(CPP) test-wchar.cpp -std=c++11 -mcrt=clib2 -o $@ -H

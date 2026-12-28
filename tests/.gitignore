@@ -17,3 +17,4 @@
 /test-tls
 /test-wchar
 /test-call-once
+/test-thread-exit
