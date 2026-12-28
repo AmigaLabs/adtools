@@ -1,3 +1,4 @@
+#include <bits/gthr.h>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -59,6 +60,32 @@ static void test_thread_ids() {
 	}
 }
 
+// Deleting a key removes every task's value without calling its destructor.
+static void test_key_delete() {
+	__gthread_key_t keep, key;
+	if (__gthread_key_create(&keep, nullptr) ||
+	    __gthread_setspecific(keep, &keep) ||
+	    __gthread_key_create(&key, [](void *) { std::abort(); }) ||
+	    __gthread_setspecific(key, &key))
+		std::abort();
+
+	std::thread worker([&] {
+		__gthread_key_t next;
+		if (__gthread_getspecific(key) ||
+		    __gthread_setspecific(key, &key) ||
+		    __gthread_key_delete(key) ||
+		    __gthread_key_create(&next, nullptr) ||
+		    next.id != key.id || __gthread_getspecific(next))
+			std::abort();
+		key = next;
+	});
+	worker.join();
+
+	if (__gthread_getspecific(key) || __gthread_getspecific(keep) != &keep ||
+	    __gthread_key_delete(key) || __gthread_key_delete(keep))
+		std::abort();
+}
+
 // A failed self-join must leave the worker joinable by its parent.
 static void test_self_join() {
 	std::mutex mutex;
@@ -99,6 +126,7 @@ int main(int argc, char **) {
 	test_spurious_wake(true);
 	test_self_join();
 	test_thread_ids();
+	test_key_delete();
 
 	std::thread t1(call_from_thread);
 	std::cout << "Start join" << std::endl;
