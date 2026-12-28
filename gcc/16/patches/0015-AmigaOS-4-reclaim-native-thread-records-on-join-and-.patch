@@ -1,7 +1,7 @@
 From ac5d8b1a925513bda51bc0159d5e5ab6b1cf008f Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 16:57:03 +0100
-Subject: [PATCH 15/17] AmigaOS 4: reclaim native thread records on join and
+Subject: [PATCH 15/18] AmigaOS 4: reclaim native thread records on join and
  detach
 
 Reserve ID zero for the empty C++ thread ID. Return EAGAIN if DOS

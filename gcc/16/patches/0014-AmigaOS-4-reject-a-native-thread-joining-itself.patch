@@ -1,7 +1,7 @@
 From cd249519807f86fc7cde0a48891ce9412551dcc4 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 16:32:50 +0100
-Subject: [PATCH 14/17] AmigaOS 4: reject a native thread joining itself
+Subject: [PATCH 14/18] AmigaOS 4: reject a native thread joining itself
 
 Return EDEADLK instead of waiting for the caller to finish. Protect
 the registry lookup and publish completion with release/acquire so a

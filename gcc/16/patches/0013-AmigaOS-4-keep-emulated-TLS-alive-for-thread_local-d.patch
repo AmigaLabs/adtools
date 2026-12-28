@@ -1,7 +1,7 @@
 From 533042b788947f2381e55849027b18c1ccd00527 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 15:42:07 +0100
-Subject: [PATCH 13/17] AmigaOS 4: keep emulated TLS alive for thread_local
+Subject: [PATCH 13/18] AmigaOS 4: keep emulated TLS alive for thread_local
  destructors
 
 The native and clib4 backends can run the emutls key destructor
