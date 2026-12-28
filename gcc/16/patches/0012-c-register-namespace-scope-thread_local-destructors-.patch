@@ -1,0 +1,40 @@
+From 08e4d87eb00f1322a7491947cca70ab969603797 Mon Sep 17 00:00:00 2001
+From: Bernie Innocenti <bernie@codewiz.org>
+Date: Wed, 4 Nov 2026 16:56:39 +0900
+Subject: [PATCH 12/13] c++: register namespace-scope thread_local destructors
+ without __cxa_atexit
+
+They went to neither __cxa_thread_atexit nor the static destructors, so
+-fno-use-cxa-atexit targets never ran them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gcc/cp/decl2.cc | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/gcc/cp/decl2.cc b/gcc/cp/decl2.cc
+index 8bd893db7753ad1345c15a214d9569663ef504f6..ccac53fc53197d9b466f6e3be2e83534a500fb1b 100644
+--- a/gcc/cp/decl2.cc
++++ b/gcc/cp/decl2.cc
+@@ -4831,14 +4831,16 @@ one_static_initialization_or_destruction (bool initp, tree decl, tree init,
+ 	  if (sanitize_flags_p (SANITIZE_ADDRESS, decl))
+ 	    if (varpool_node *vnode = varpool_node::get (decl))
+ 	      vnode->dynamically_initialized = 1;
+ 	}
+ 
+       /* If we're using __cxa_atexit, register a function that calls the
+-	 destructor for the object.  */
+-      if (flag_use_cxa_atexit)
++	 destructor for the object.  A thread_local goes to
++	 __cxa_thread_atexit either way: without __cxa_atexit, nothing else
++	 would destroy it.  */
++      if (flag_use_cxa_atexit || CP_DECL_THREAD_LOCAL_P (decl))
+ 	finish_expr_stmt (register_dtor_fn (decl, omp_target));
+     }
+   else
+     finish_expr_stmt (build_cleanup (decl));
+ 
+   /* Finish the guard if-stmt, if necessary.  */
+-- 
+2.55.0
+

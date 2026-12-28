@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 
+static int destroyed;
+
 class Test
 {
   int testVar;
@@ -17,11 +19,13 @@ public:
 
   ~Test()
   {
+    destroyed = testVar;
     IDOS->Printf("Destruct Test\n");
   }
 
-  void test()
+  void test(int value)
   {
+    testVar = value;
     IDOS->Printf("test()\n");
   }
 };
@@ -31,18 +35,22 @@ thread_local Test test;
 static void call_from_thread()
 {
   IDOS->Printf("Inside thread\n");
-  test.test();
+  test.test(42);
 }
 
 int main(void)
 {
   IDOS->Printf("Inside main()\n");
 
-  test.test();
+  test.test(17);
 
   std::thread t1(call_from_thread);
 
   t1.join();
+
+  // The worker destructor must see its own value before TLS is released.
+  if (destroyed != 42)
+    return 1;
 
   IDOS->Printf("Exit main()\n");
 
