@@ -13,6 +13,7 @@ TESTS = \
 	test-std-string \
 	test-thread \
 	test-thread-exit \
+	test-condition-variable \
 	test-wchar \
 	test-pthread-option
 
@@ -41,6 +42,11 @@ test-thread-direct: test-thread.cpp ../gcc/repo/libgcc/gthr-amigaos-native.c
 # Fails, hangs or crashes without the patch "Clean up thread-specific data when an
 # AmigaOS thread ends". Add for instance -mcrt=clib4 to CPP for another library.
 test-thread-exit: test-thread-exit.cpp
+	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
+
+# "first" and "notify" crash without the patch "Make condition variables work in
+# threads that AmigaOS started".
+test-condition-variable: test-condition-variable.cpp
 	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
 
 test-wchar: test-wchar.cpp

@@ -1,0 +1,262 @@
+From cf2e20a17dbabd8193932219c36cf109921a4623 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:04:52 +0000
+Subject: [PATCH 46/46] libgcc: Make condition variables work in threads that AmigaOS
+ started
+
+__gthread_cond_timedwait() and __gthread_cond_signal() used the list of
+threads without creating it first. A program whose first use of threads was
+a timed wait or a notification crashed.
+
+A task that __gthread_create() didn't start has no entry in that list: the
+main thread of a program that never created a thread, or a process made with
+CreateNewProc(). For it __gthread_cond_wait() returned EINVAL at once, with
+the mutex held, and std::condition_variable::wait() with a condition went
+round for ever.
+
+Now:
+- both functions create the list
+- a task without an entry gets one when it first waits. Nobody learns when
+  such a task ends, so it closes its timer after each timed wait, and its
+  entry is not freed
+- a timed wait that runs out returns ETIMEDOUT
+---
+ libgcc/gthr-amigaos-native.c | 96 +++++++++++++++++++++---------------
+ 1 file changed, 56 insertions(+), 40 deletions(-)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index c257845539e2a441e19cd2f568394dbe123cd3d7..546c0ac73603fe78e9250c410592217ba1180d51 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -117,12 +117,15 @@ struct threadentry
+   /* Valid if finished is set */
+   void *result;
+ 
+   /* Thread is detached (and cannot be joined) */
+   int detached;
+ 
++  /* Not started by __gthread_create(), so we don't learn when it ends */
++  int foreign;
++
+   void *(*entry) (void*);
+   void *args;
+ 
+   /* The next thread in the condition wait list. A thread can only be in one
+    * cond wait list so we can embed the linking in this structure.
+    */
+@@ -599,12 +602,13 @@ static void init_threadstore (void)
+   iexec->InitSemaphore (&threadstore->sem);
+ 
+   /* Create thread structure for this thread (aka root thread) */
+   if (!(thr = __gthread_new_threadentry ()))
+     goto bailout;
+   thr->process = (struct Process*)iexec->FindTask(NULL);
++  thr->foreign = 1;
+ 
+   threadstore->threads = thr;
+   return;
+ bailout:
+   if (threadstore)
+     iexec->FreeVec (threadstore);
+@@ -690,12 +694,48 @@ static threadentry_t *find_threadentry_by_process (struct Process *process)
+           break;
+       thr = thr->next;
+     }
+   return thr;
+ }
+ 
++/**
++ * Return the entry of the calling thread. A thread that was started by other
++ * means than __gthread_create() gets one now.
++ *
++ * @return the entry or NULL.
++ */
++static threadentry_t *this_threadentry (void)
++{
++  struct Process *process;
++  threadentry_t *thr;
++
++  /* Initialize libs */
++  __gthread_once (&libs_once, init_libs);
++
++  /* Initialize our private threadstore, but only once */
++  __gthread_once (&threadstore_once, init_threadstore);
++
++  if (!threadstore)
++    return NULL;
++
++  process = (struct Process *)iexec->FindTask (NULL);
++
++  iexec->ObtainSemaphore (&threadstore->sem);
++  thr = find_threadentry_by_process (process);
++  /* The address of a thread that has ended can be used again */
++  if ((!thr || thr->finished) && (thr = __gthread_new_threadentry ()))
++    {
++      thr->process = process;
++      thr->foreign = 1;
++      thr->next = threadstore->threads;
++      threadstore->threads = thr;
++    }
++  iexec->ReleaseSemaphore (&threadstore->sem);
++  return thr;
++}
++
+ static threadentry_t *find_threadentry_by_id (__gthread_t id)
+ {
+   threadentry_t *thr;
+   thr = threadstore->threads;
+   while (thr)
+     {
+@@ -740,34 +780,15 @@ __gthread_equal (__gthread_t t1, __gthread_t t2)
+   return t1 == t2;
+ }
+ 
+ __gthread_t
+ __gthread_self (void)
+ {
+-  struct Task *task;
+-  threadentry_t *thr;
+-  __gthread_t id;
+-
+-  /* Initialize libs */
+-  __gthread_once (&libs_once, init_libs);
+-
+-  /* Initialize our private threadstore, but only once */
+-  __gthread_once (&threadstore_once, init_threadstore);
+-
+-  task = iexec->FindTask(NULL);
+-  iexec->ObtainSemaphoreShared (&threadstore->sem);
+-  if ((thr = find_threadentry_by_process ((struct Process *)task)))
+-    {
+-      id = thr->id;
+-    }
+-  else
+-    /* FIXME: Record this thread */
+-    id = -1;
++  threadentry_t *thr = this_threadentry ();
+ 
+-  iexec->ReleaseSemaphore (&threadstore->sem);
+-  return id;
++  return thr ? thr->id : -1;
+ }
+ 
+ int
+ __gthread_yield (void)
+ {
+   /* Initialize libs */
+@@ -801,27 +822,15 @@ __gthread_close_timer(threadentry_t *thr)
+ }
+ 
+ static int
+ __gthread_open_timer(threadentry_t **thr_p)
+ {
+   threadentry_t *thr;
+-  struct Task *task;
+-
+-  /* Initialize libs */
+-  __gthread_once (&libs_once, init_libs);
+ 
+-  task = iexec->FindTask(NULL);
+-
+-  iexec->ObtainSemaphoreShared (&threadstore->sem);
+-  if (!(thr = find_threadentry_by_process((struct Process*)task)))
+-    {
+-      /* This is not our thread */
+-      iexec->ReleaseSemaphore (&threadstore->sem);
+-      return -1;
+-    }
+-  iexec->ReleaseSemaphore (&threadstore->sem);
++  if (!(thr = this_threadentry ()))
++    return ENOMEM;
+ 
+   /* Only we can open the timer device */
+   if (!thr->timer_port)
+     {
+       if (!(thr->timer_port = iexec->CreateMsgPort ()))
+         goto bailout;
+@@ -837,13 +846,13 @@ __gthread_open_timer(threadentry_t **thr_p)
+     }
+ 
+   *thr_p = thr;
+   return 0;
+ bailout:
+   __gthread_close_timer(thr);
+-  return -1;
++  return ENOMEM;
+ }
+ 
+ /******************************************************************************/
+ 
+ /**
+  * Remove the given thread from the condition wait list.
+@@ -884,12 +893,15 @@ __gthread_cond_signal (__gthread_cond_t *__cond)
+   __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
+   threadentry_t *thr;
+ 
+   /* Initialize libs */
+   __gthread_once (&libs_once, init_libs);
+ 
++  /* Initialize our private threadstore, but only once */
++  __gthread_once (&threadstore_once, init_threadstore);
++
+   /* Most of the time, we are called with the same mutex being locked that is
+    * supplied to __gthread_cond_wait(). However,  most of the time is not always,
+    * so we have to make the lists manipulation atomic on our own.
+    */
+   iexec->ObtainSemaphore (&threadstore->sem);
+ 
+@@ -968,17 +980,16 @@ __gthread_cond_wait_prepare (threadentry_t *self_thr, __internal_gthread_cond_t
+ }
+ 
+ int
+ __gthread_cond_wait (__gthread_cond_t *__cond, __gthread_mutex_t *mutex)
+ {
+   __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
+-  __gthread_t self = __gthread_self ();
+   threadentry_t *self_thr;
+ 
+-  if (!(self_thr = find_threadentry_by_id (self)))
+-    return EINVAL;
++  if (!(self_thr = this_threadentry ()))
++    return ENOMEM;
+ 
+   __gthread_cond_wait_prepare (self_thr, cond, mutex);
+ 
+   /* Wait for anyone notifiying us */
+   while (!(iexec->Wait (SIGF_SINGLE) & SIGF_SINGLE));
+ 
+@@ -1042,25 +1053,30 @@ __gthread_cond_timedwait (__gthread_cond_t *__cond,
+   sigs = iexec->Wait (SIGF_SINGLE | timer_mask);
+ 
+   if (!(iexec->CheckIO (&self_thr->timer_io->Request)))
+     iexec->AbortIO (&self_thr->timer_io->Request);
+   iexec->WaitIO (&self_thr->timer_io->Request);
+ 
++  /* Nobody else would do that when such a thread ends */
++  if (self_thr->foreign)
++    __gthread_close_timer (self_thr);
++
+   __gthread_mutex_lock (mutex);
+ 
+   /* Receiving the proper SIGF_SINGLE also means that we have been removed from
+    * the cond's waiting list, but if this was a timeout, we have not yet been
+    * removed. So we remove ourselves. This is safe, even if we have been removed.
+    */
+   if (!(sigs & SIGF_SINGLE))
+     {
+       iexec->ObtainSemaphore (&threadstore->sem);
+       __gthread_remove_thread_from_cond_wait_list (cond, self_thr);
+       iexec->ReleaseSemaphore (&threadstore->sem);
++      return ETIMEDOUT;
+     }
+-  return err;
++  return 0;
+ }
+ 
+ int
+ __gthread_cond_destroy (__gthread_cond_t *__cond UNUSED)
+ {
+   return 0;
+-- 
+2.49.0.windows.1
+
