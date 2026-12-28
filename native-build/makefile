@@ -87,7 +87,7 @@ DIST_VERSION=$(shell date +%Y%m%d)-$(shell git rev-list --count HEAD)
 export glibcxx_cv_PTHREAD_COND_CLOCKWAIT=no
 
 # Set up the necessary variables for the CLIBs
-CLIB4_SUPPORT=$(filter 15 13 11 8 6,$(GCC_MAJOR_VERSION))
+CLIB4_SUPPORT=$(filter 16 15 13 11 8 6,$(GCC_MAJOR_VERSION))
 CLIB4_URL=https://github.com/AmigaLabs/clib4
 CLIB4_DIR=downloads/clib4/
 CLIB4_RELEASE_ARCHIVE_NAME=adtools-os4-clib4-$(DIST_VERSION).lha

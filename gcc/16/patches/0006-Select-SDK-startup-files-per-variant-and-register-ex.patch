@@ -1,0 +1,271 @@
+From 282256c2a16570c89b35d91344ca638be7624dca Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 13:51:30 +0100
+Subject: [PATCH 6/6] Select SDK startup files per variant and register
+ exception frames
+
+Adapt the Newlib search paths and clib2/Newlib exception registration from AmigaPorts/gcc fc80ca0c5. SDK 54.25 only ships a subset of the startup files in the baserel and small-data directories. Fall back per file and keep the clib4 startup registration.
+---
+ gcc/config/rs6000/amigaos.h          | 45 ++++++++++++--
+ gcc/config/rs6000/t-amigaos          |  3 +
+ libgcc/config/rs6000/amigaos-crteh.c | 88 ++++++++++++++++++++++++++++
+ libgcc/config/rs6000/t-amigaos       | 14 +++++
+ 4 files changed, 144 insertions(+), 6 deletions(-)
+ create mode 100644 libgcc/config/rs6000/amigaos-crteh.c
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 7352b4444b6505caed0368aecddc4444a8f2f67b..17f6351ac0c6a5e4fa7253d7ce06350e3470d897 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -228,12 +228,13 @@ ASM_OPT_ANY
+ %(base_sdk)clib2/%{mcrt=clib2-ts:lib.threadsafe; :lib}" \
+                  "%{!msoft-float:%(lib_subdir_type)}/crtbegin.o \
+ %(base_sdk)clib2/%{mcrt=clib2-ts:lib.threadsafe; :lib}" \
+                  "%{!msoft-float:%(lib_subdir_type)}/crt0.o"
+ 
+ #define ENDFILE_CLIB2_SPEC "\
++%{!shared:crtehend.o%s} \
+ %(base_sdk)clib2/%{mcrt=clib2-ts:lib.threadsafe; :lib}" \
+                  "%{!msoft-float:%(lib_subdir_type)}/crtend.o"
+ 
+ /* clib4 */
+ 
+ #define CPP_CLIB4_SPEC "\
+@@ -287,23 +288,45 @@ ASM_OPT_ANY
+ 
+ #define CPP_NEWLIB_SPEC "\
+ -idirafter %(base_sdk)newlib/include -idirafter %(base_sdk)local/newlib/include"
+ 
+ #define LIB_SUBDIR_NEWLIB_SPEC "lib%(lib_subdir_type)"
+ 
++/* The newlib baserel, small-data and soft-float directories of the SDK
++   only hold the files that differ (baserel has just crtbegin.o,
++   small-data just libc.a), so fall back to the plain lib directory for
++   everything else.  */
+ #define LINK_NEWLIB_SPEC "\
+ -L%(base_sdk)newlib/%(lib_subdir_newlib) \
+ -L%(base_gcc)lib/gcc/ppc-amigaos/%(version)/newlib/%(lib_subdir_newlib) \
+--L%(base_sdk)local/newlib/%(lib_subdir_newlib)"
++-L%(base_sdk)local/newlib/%(lib_subdir_newlib) \
++%{mbaserel|msdata|msdata=default|msdata=sysv|msoft-float: \
++-L%(base_sdk)newlib/lib -L%(base_sdk)local/newlib/lib}"
++
++/* Spec function arguments do not expand %(...), hence BASE_SDK_SPEC and
++   the variant directories spelled out.  */
++#define NEWLIB_CRT_VARIANT_SPEC(dir, f) \
++"%:if-exists-else(" BASE_SDK_SPEC "newlib/lib/" dir "/" f \
++" " BASE_SDK_SPEC "newlib/lib/" f ")"
++
++#define NEWLIB_CRT_SPEC(f) \
++"%{mbaserel:" NEWLIB_CRT_VARIANT_SPEC ("baserel", f) ";" \
++" msdata|msdata=default|msdata=sysv:" \
++NEWLIB_CRT_VARIANT_SPEC ("small-data", f) ";" \
++" msoft-float:" NEWLIB_CRT_VARIANT_SPEC ("soft-float", f) ";" \
++" :" BASE_SDK_SPEC "newlib/lib/" f "}"
+ 
+ /* newlib startfile should work for all library flavours */
+-#define STARTFILE_NEWLIB_SPEC "\
+-%{shared: %(base_sdk)newlib/%(lib_subdir_newlib)/shcrtbegin.o} %{!shared: %(base_sdk)newlib/%(lib_subdir_newlib)/crtbegin.o}"
++#define STARTFILE_NEWLIB_SPEC \
++"%{shared: " NEWLIB_CRT_SPEC ("shcrtbegin.o") "} " \
++"%{!shared: " NEWLIB_CRT_SPEC ("crtbegin.o") "}"
+ 
+-#define ENDFILE_NEWLIB_SPEC "\
+-%{shared: %(base_sdk)newlib/%(lib_subdir_newlib)/shcrtend.o} %{!shared: %(base_sdk)newlib/%(lib_subdir_newlib)/crtend.o}"
++/* crtehend.o: see LINK_EH_BEGIN.  */
++#define ENDFILE_NEWLIB_SPEC \
++"%{shared: " NEWLIB_CRT_SPEC ("shcrtend.o") "} " \
++"%{!shared: crtehend.o%s " NEWLIB_CRT_SPEC ("crtend.o") "}"
+ 
+ /* End clib specific */
+ 
+ /* CPP_OS_DEFAULT_SPEC - patch 0018: respect -nostdinc for SDK includes */
+ #undef CPP_OS_DEFAULT_SPEC
+ #define CPP_OS_DEFAULT_SPEC "\
+@@ -324,13 +347,13 @@ mcrt=default|!mcrt=*: %{mcrt=default|!nostdinc: %(cpp_amiga_default)}; \
+ --defsym __amigaos4__=1 \
+ --eh-frame-hdr \
+ %{!shared: %{!use-dynld: -Bstatic}} \
+ -q -d %{h*} %{v:-V} %{G*} \
+ %{Wl,*:%*} %{YP,*} %{R*} \
+ %{Qy:} %{!Qn:-Qy} \
+-%(link_thread) %(link_shlib) %(link_text) \
++%(link_eh_begin) %(link_thread) %(link_shlib) %(link_text) \
+ %{mbaserel: %{msdata|msdata=default|msdata=sysv: %e-mbaserel and -msdata options are incompatible}} \
+ %{mcrt=clib2|mcrt=clib2-ts: %(link_clib2); \
+ mcrt=clib4: %(link_clib4); \
+ mcrt=ixemul: %(link_ixemul); \
+ mcrt=libnix: %(link_libnix); \
+ mcrt=newlib: %(link_newlib); \
+@@ -347,12 +370,21 @@ mcrt=default|!mcrt=*: %(link_amiga_default); \
+ #define LINK_TEXT ""
+ #endif
+ 
+ #define LINK_SHLIB "\
+ %{shared:-shared -dy --defsym __dynld_version__=1} %{!shared: %{static:-static}} %{use-dynld: -dy}"
+ 
++/* newlib's and clib2's startup code does not register the program's
++   .eh_frame with the unwinder, so libgcc's crtehbegin.o and crtehend.o
++   do (clib4's does).  crtehbegin.o marks the start of .eh_frame, so it
++   comes first, ahead of the thread object; crtehend.o ends it, after
++   every library.  */
++#define LINK_EH_BEGIN "\
++%{!shared:%{!r:%{!nostdlib:%{!nostartfiles:\
++%{mcrt=newlib|mcrt=clib2|mcrt=clib2-ts|mcrt=default|!mcrt=*:crtehbegin.o%s}}}}}"
++
+ #define LINK_THREAD "\
+ %{pthread:%{!mcrt=clib4:%e-pthread requires -mcrt=clib4}} \
+ %s%{athread=native:gthr-amigaos-native.o;athread=single:gthr-amigaos-single.o;athread=pthread:%{mcrt=clib4:gthr-amigaos-pthread.o;:%e-athread=pthread requires -mcrt=clib4}}"
+ 
+ #undef STARTFILE_SPEC
+ #define STARTFILE_SPEC "\
+@@ -423,12 +455,13 @@ mcrt=default|!mcrt=*: %(endfile_amiga_default); \
+   {"link_newlib", LINK_NEWLIB_SPEC}, \
+   {"startfile_newlib", STARTFILE_NEWLIB_SPEC}, \
+   {"endfile_newlib", ENDFILE_NEWLIB_SPEC}, \
+   /* used in link spec  */ \
+   {"link_text", LINK_TEXT}, \
+   {"link_shlib", LINK_SHLIB}, \
++  {"link_eh_begin", LINK_EH_BEGIN}, \
+   {"link_thread", LINK_THREAD},
+ 
+ #undef DEFAULT_VTABLE_THUNKS
+ #ifndef USE_GNULIBC_1
+ #define DEFAULT_VTABLE_THUNKS 1
+ #endif
+diff --git a/gcc/config/rs6000/t-amigaos b/gcc/config/rs6000/t-amigaos
+index 872101d453de39cfe61ba72199fe48f87045495a..e5c651da4d2616fde3613671320f9cac3e35bca0 100644
+--- a/gcc/config/rs6000/t-amigaos
++++ b/gcc/config/rs6000/t-amigaos
+@@ -15,6 +15,9 @@ NATIVE_SYSTEM_HEADER_DIR=/gcc/include
+ # Build the libraries for both newlib, clib2 and clib4
+ # We do not build soft float flavours as none of the
+ # libs support soft floats
+ MULTILIB_OPTIONS = mcrt=newlib/mcrt=clib2/mcrt=clib4
+ MULTILIB_DIRNAMES = newlib clib2 clib4
+ #MULTILIB_REUSE = =mcrt=newlib
++
++# The thread-safe clib2 variant uses the same GCC runtime.
++MULTILIB_MATCHES += mcrt?clib2=mcrt?clib2-ts
+diff --git a/libgcc/config/rs6000/amigaos-crteh.c b/libgcc/config/rs6000/amigaos-crteh.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..445ebd1fa998250ca831f7e2940f5b8ce61b0069
+--- /dev/null
++++ b/libgcc/config/rs6000/amigaos-crteh.c
+@@ -0,0 +1,88 @@
++/* Register the .eh_frame of an AmigaOS 4 program with the unwinder.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++
++This file is part of GCC.
++
++GCC is free software; you can redistribute it and/or modify it under
++the terms of the GNU General Public License as published by the Free
++Software Foundation; either version 3, or (at your option) any later
++version.
++
++GCC is distributed in the hope that it will be useful, but WITHOUT ANY
++WARRANTY; without even the implied warranty of MERCHANTABILITY or
++FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++for more details.
++
++Under Section 7 of GPL version 3, you are granted additional
++permissions described in the GCC Runtime Library Exception, version
++3.1, as published by the Free Software Foundation.
++
++You should have received a copy of the GNU General Public License and
++a copy of the GCC Runtime Library Exception along with this program;
++see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
++<http://www.gnu.org/licenses/>.  */
++
++/* AmigaOS has no dl_iterate_phdr, so the unwinder only finds the frames
++   that are registered with __register_frame_info.  clib4's startup code
++   registers the program's .eh_frame; newlib's and clib2's do not, and
++   without it the unwinder finds no frame to unwind.  For those two the
++   driver links crtehbegin.o, built from this file with CRT_BEGIN, ahead
++   of every other object, and crtehend.o, built with CRT_END, after every
++   library, as crtstuff.c's crtbegin.o and crtend.o do elsewhere.
++
++   The registration functions are weak, so that a program that never
++   unwinds does not pull in the unwinder.  */
++
++#include "tconfig.h"
++#include "tsystem.h"
++#include "coretypes.h"
++#include "tm.h"
++#include "libgcc_tm.h"
++#include "unwind-dw2-fde.h"
++
++#if defined (CRT_BEGIN)
++
++extern void __register_frame_info (const void *, struct object *)
++  __attribute__ ((weak));
++extern void *__deregister_frame_info (const void *)
++  __attribute__ ((weak));
++
++/* The start of the program's .eh_frame: nothing is linked before this
++   that unwinds.  */
++static const char __EH_FRAME_BEGIN__[]
++  __attribute__ ((used, section (__LIBGCC_EH_FRAME_SECTION_NAME__),
++		  aligned (4)))
++  = { };
++
++static struct object object;
++
++/* The startup code runs the constructors from the end of .ctors, where
++   priority 0 sorts, so this runs before any other, and the destructors
++   from the start of .dtors, so the one below runs after any other.  */
++#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
++
++static void __attribute__ ((constructor (0)))
++amigaos_register_frames (void)
++{
++  if (__register_frame_info)
++    __register_frame_info (__EH_FRAME_BEGIN__, &object);
++}
++
++static void __attribute__ ((destructor (0)))
++amigaos_deregister_frames (void)
++{
++  if (__deregister_frame_info)
++    __deregister_frame_info (__EH_FRAME_BEGIN__);
++}
++
++#elif defined (CRT_END)
++
++/* The zero length that ends the frames the unwinder walks.  */
++static const int __FRAME_END__[]
++  __attribute__ ((used, section (__LIBGCC_EH_FRAME_SECTION_NAME__),
++		  aligned (4)))
++  = { 0 };
++
++#else
++#error "compile with CRT_BEGIN or CRT_END"
++#endif
+diff --git a/libgcc/config/rs6000/t-amigaos b/libgcc/config/rs6000/t-amigaos
+index 78223eaaed25a87030ec4d487635c81759986ede..888f67c924fa8452874b0a5c2835486c8aa5772c 100644
+--- a/libgcc/config/rs6000/t-amigaos
++++ b/libgcc/config/rs6000/t-amigaos
+@@ -50,6 +50,20 @@ EXTRA_PARTS += gthr-amigaos-native.o gthr-amigaos-single.o
+ ifeq ($(MULTISUBDIR),/clib4)
+ EXTRA_PARTS += gthr-amigaos-pthread.o
+ endif
+ 
+ gthr-amigaos-%.o: $(srcdir)/gthr-amigaos-%.c $(srcdir)/gthr-amigaos.h
+ 	$(gcc_compile) -c $<
++
++# clib4's startup code registers the program's .eh_frame with the
++# unwinder, newlib's and clib2's do not; see amigaos-crteh.c.
++ifneq ($(MULTISUBDIR),/clib4)
++EXTRA_PARTS += crtehbegin.o crtehend.o
++endif
++
++crteh_compile = $(gcc_compile) -fno-exceptions -fno-asynchronous-unwind-tables
++
++crtehbegin.o: $(srcdir)/config/rs6000/amigaos-crteh.c
++	$(crteh_compile) -DCRT_BEGIN -c $<
++
++crtehend.o: $(srcdir)/config/rs6000/amigaos-crteh.c
++	$(crteh_compile) -DCRT_END -c $<
+-- 
+2.55.0
+

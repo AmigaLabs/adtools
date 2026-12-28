@@ -1,0 +1,501 @@
+From 7a10faf800b10598533012f5b474502a5da2ba9d Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 13:51:27 +0100
+Subject: [PATCH 5/6] Build the clib4 pthread runtime selected by
+ -athread=pthread
+
+Port the AmigaPorts/gcc AmigaOS 4 thread backends from fc80ca0c5. Use the actual object name, link libpthread and provide room for clib4 condition variables. Use the single-thread call_once implementation and let g++ supply the native model when none was selected.
+
+Related to AmigaLabs/adtools#57. Rebuild C++ libraries and applications together because the condition variable layout changed.
+---
+ gcc/config/rs6000/amigaos.h                   |   5 +-
+ gcc/cp/g++spec.cc                             |  22 +++
+ libgcc/config/rs6000/t-amigaos                |   7 +-
+ libgcc/gthr-amigaos-asserts.h                 |   2 +-
+ ...amigaos-posix.c => gthr-amigaos-pthread.c} | 128 +++++++++++++++++-
+ libgcc/gthr-amigaos-single.c                  |  92 ++++++++++++-
+ libgcc/gthr-amigaos.h                         |   4 +-
+ 7 files changed, 247 insertions(+), 13 deletions(-)
+ rename libgcc/{gthr-amigaos-posix.c => gthr-amigaos-pthread.c} (56%)
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 2082236abbb57c3f590ecafa88e182655ebcd98d..7352b4444b6505caed0368aecddc4444a8f2f67b 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -348,13 +348,14 @@ mcrt=default|!mcrt=*: %(link_amiga_default); \
+ #endif
+ 
+ #define LINK_SHLIB "\
+ %{shared:-shared -dy --defsym __dynld_version__=1} %{!shared: %{static:-static}} %{use-dynld: -dy}"
+ 
+ #define LINK_THREAD "\
+-%s%{athread=native:gthr-amigaos-native.o;athread=single:gthr-amigaos-single.o;athread=pthread:gthr-amigaos-pthread.o}"
++%{pthread:%{!mcrt=clib4:%e-pthread requires -mcrt=clib4}} \
++%s%{athread=native:gthr-amigaos-native.o;athread=single:gthr-amigaos-single.o;athread=pthread:%{mcrt=clib4:gthr-amigaos-pthread.o;:%e-athread=pthread requires -mcrt=clib4}}"
+ 
+ #undef STARTFILE_SPEC
+ #define STARTFILE_SPEC "\
+ %{mcrt=clib2|mcrt=clib2-ts: %(startfile_clib2); \
+ mcrt=clib4: %(startfile_clib4); \
+ mcrt=ixemul: %(startfile_ixemul); \
+@@ -373,13 +374,13 @@ mcrt=newlib: %(endfile_newlib); \
+ mcrt=default|!mcrt=*: %(endfile_amiga_default); \
+ : %eInvalid C runtime library}"
+ 
+ /* patch 0039: pthread support in LIB_SPEC */
+ #undef LIB_SPEC
+ #define LIB_SPEC "\
+---start-group %{pthread:-lpthread} -lc --end-group"
++--start-group %{pthread|athread=pthread:-lpthread} -lc --end-group"
+ 
+ #undef TARGET_DEFAULT
+ #define TARGET_DEFAULT 0
+ 
+ #undef SUBTARGET_EXTRA_SPECS
+ #define SUBTARGET_EXTRA_SPECS \
+diff --git a/gcc/cp/g++spec.cc b/gcc/cp/g++spec.cc
+index a9bf3b6458f254cb3d36d025bc4d8973204a879b..87bf9a72531c63d70f1dff97621d9bc00af56b63 100644
+--- a/gcc/cp/g++spec.cc
++++ b/gcc/cp/g++spec.cc
+@@ -323,12 +323,16 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
+      is provided as a separate DSO, which we must also append.
+      However, a platform might have the ability to forward the ABI library
+      from libc++, or combine it in some other way; in that case, LIBCXXABI
+      should be set to NULL to signal that it need not be appended.  */
+   if (which_library == USE_LIBCXX && LIBCXXABI != NULL)
+     num_args += 4;
++#ifdef TARGET_AMIGAOS
++  /* Allow for the default thread model below.  */
++  num_args++;
++#endif
+   new_decoded_options = XNEWVEC (struct cl_decoded_option, num_args);
+ 
+   i = 0;
+   j = 0;
+ 
+   /* Copy the 0th argument, i.e., the name of the program itself.  */
+@@ -431,12 +435,30 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
+ 	{
+ 	  generate_option (OPT_Wl_, LD_STATIC_OPTION, 1, CL_DRIVER,
+ 			   &new_decoded_options[j]);
+ 	  j++;
+ 	}
+ #endif
++#ifdef TARGET_AMIGAOS
++      /* gthr-amigaos.h declares the __gthread functions extern, so every
++	 program using libstdc++ needs a thread runtime object, which the
++	 driver links only for -athread=.  Default to the native one.  */
++      {
++	bool saw_athread = false;
++	for (i = 0; i < argc; i++)
++	  if (decoded_options[i].opt_index == OPT_athread_)
++	    saw_athread = true;
++	if (!saw_athread)
++	  {
++	    generate_option (OPT_athread_, "native", 1, CL_DRIVER,
++			     &new_decoded_options[j]);
++	    j++;
++	  }
++      }
++#endif
++
+       if (which_library == USE_LIBCXX)
+ 	{
+ 	  generate_option (OPT_l,
+ 			 saw_profile_flag ? LIBCXX_PROFILE : LIBCXX, 1,
+ 			 CL_DRIVER, &new_decoded_options[j]);
+ 	  if (LIBCXXABI != NULL)
+diff --git a/libgcc/config/rs6000/t-amigaos b/libgcc/config/rs6000/t-amigaos
+index fa9d22e72161436c81f6a9f687ddaa752f01a966..78223eaaed25a87030ec4d487635c81759986ede 100644
+--- a/libgcc/config/rs6000/t-amigaos
++++ b/libgcc/config/rs6000/t-amigaos
+@@ -41,10 +41,15 @@ SHLIB_LINK = $(GCC_FOR_TARGET) -shared $(SHLIB_OBJS) -nodefaultlibs $(LIBGCC2_CF
+ # Install the shared libgcc library, but ensure that the name is libgcc.so
+ SHLIB_INSTALL = \
+ 	$(mkinstalldirs) $(DESTDIR)$(inst_libdir); \
+ 	$(INSTALL_DATA) $(SHLIB_DIR)/$(SHLIB_SONAME) \
+ 	  $(DESTDIR)$(inst_libdir)/libgcc$(SHLIB_EXT);
+ 
+-EXTRA_PARTS += gthr-amigaos-native.o gthr-amigaos-single.o gthr-amigaos-pthread.o
++EXTRA_PARTS += gthr-amigaos-native.o gthr-amigaos-single.o
++
++# Only clib4 has pthreads, so -athread=pthread is a clib4-only option.
++ifeq ($(MULTISUBDIR),/clib4)
++EXTRA_PARTS += gthr-amigaos-pthread.o
++endif
+ 
+ gthr-amigaos-%.o: $(srcdir)/gthr-amigaos-%.c $(srcdir)/gthr-amigaos.h
+ 	$(gcc_compile) -c $<
+diff --git a/libgcc/gthr-amigaos-asserts.h b/libgcc/gthr-amigaos-asserts.h
+index 8e5830a421fa0cff0065f6937d5871da2759ddd5..b8c2f60dd49bc3c5312e232b8a9a3639ae3e734e 100644
+--- a/libgcc/gthr-amigaos-asserts.h
++++ b/libgcc/gthr-amigaos-asserts.h
+@@ -1,8 +1,8 @@
+ #ifndef __cplusplus
+ _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "Access to uint32_t is not lock free");
+ _Static_assert(__atomic_always_lock_free(sizeof(char), 0), "Access to char is not lock free");
+ _Static_assert(sizeof(__gthread_once_t) >= sizeof(__internal_gthread_once_t), "__gthread_once_t not large enough!");
+ _Static_assert(sizeof(__gthread_mutex_t) >= sizeof(__internal_gthread_mutex_t), "__gthread_mutex_t not large enough!");
+ _Static_assert(sizeof(__gthread_recursive_mutex_t) >= sizeof(__internal_gthread_mutex_t), "__gthread_recursive_mutex_t not large enough!");
+-_Static_assert(sizeof(__gthread_cond_t) >= sizeof(__internal_gthread_cond_t), "__gthread_recursive_mutex_t not large enough!");
++_Static_assert(sizeof(__gthread_cond_t) >= sizeof(__internal_gthread_cond_t), "__gthread_cond_t not large enough!");
+ #endif
+\ No newline at end of file
+diff --git a/libgcc/gthr-amigaos-posix.c b/libgcc/gthr-amigaos-pthread.c
+similarity index 56%
+rename from libgcc/gthr-amigaos-posix.c
+rename to libgcc/gthr-amigaos-pthread.c
+index e3911780750d774aa4301454a23f7d8f3a122eb6..aabe5d596167f81bbcbcef6d921917427ba326bb 100644
+--- a/libgcc/gthr-amigaos-posix.c
++++ b/libgcc/gthr-amigaos-pthread.c
+@@ -1,28 +1,39 @@
+ /**
+  * This is the posix.libraray-based implementation of gcc threads abstraction.
+  */
+ 
+ #include "gthr-amigaos.h"
+ 
++#include <errno.h>
+ #include <pthread.h>
++#include <sched.h>
++#include <time.h>
+ #include <proto/exec.h>
+ 
+ #ifdef __cplusplus
+ extern "C"
+ {
+ #endif
+ 
+ /******************************************************************************/
+ 
++/* Not pthread_once_t: __GTHREAD_ONCE_INIT is all zeros, which is not
++   PTHREAD_ONCE_INIT on clib4, and libstdc++ needs __gthread_once_unlock
++   to reset the flag when the function throws.  Same scheme as the native
++   implementation.  */
+ typedef struct
+ {
+   union
+   {
+     __gthread_once_t gonce;
+-    pthread_once_t ponce;
++    struct
++    {
++      char done;
++      char started;
++    } i;
+   } u;
+ } __internal_gthread_once_t;
+ 
+ typedef struct
+ {
+   union
+@@ -59,16 +70,37 @@ __gthread_active_p (void)
+ 
+ int
+ __gthread_once (__gthread_once_t *__once, void (*__func) (void))
+ {
+   __internal_gthread_once_t *once = (__internal_gthread_once_t *)__once;
+ 
+-  if (__gthread_active_p ())
+-    return pthread_once (&once->u.ponce, __func);
+-  else
+-    return -1;
++  if (__once == NULL || __func == NULL)
++    return EINVAL;
++
++  /* Return only once __func has completed, also when another thread runs
++     it.  If __func throws, __gthread_once_unlock clears the started flag
++     and a waiting thread takes over.  */
++  while (!__atomic_load_1 (&once->u.i.done, __ATOMIC_SEQ_CST))
++    {
++      if (!__atomic_test_and_set (&once->u.i.started, __ATOMIC_SEQ_CST))
++	{
++	  __func ();
++	  __atomic_store_1 (&once->u.i.done, 1, __ATOMIC_SEQ_CST);
++	  break;
++	}
++      sched_yield ();
++    }
++
++  return 0;
++}
++
++void
++__gthread_once_unlock (__gthread_once_t *__once)
++{
++  __internal_gthread_once_t *once = (__internal_gthread_once_t *)__once;
++  __atomic_store_1 (&once->u.i.started, 0, __ATOMIC_SEQ_CST);
+ }
+ 
+ int
+ __gthread_key_create (__gthread_key_t *__key, void (*__func) (void *))
+ {
+   int err;
+@@ -183,12 +215,96 @@ int
+ __gthread_recursive_mutex_destroy (__gthread_recursive_mutex_t *__mutex)
+ {
+   __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+   return pthread_mutex_destroy (&mx->u.pmutex);
+ }
+ 
++static void
++__gthread_to_timespec (const __gthread_time_t *t, struct timespec *ts)
++{
++  ts->tv_sec = t->seconds;
++  ts->tv_nsec = t->nanoseconds;
++}
++
++int
++__gthread_mutex_timedlock (__gthread_mutex_t *__mutex,
++			   const __gthread_time_t *abs_timeout)
++{
++  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
++  struct timespec ts;
++
++  __gthread_to_timespec (abs_timeout, &ts);
++  return pthread_mutex_timedlock (&mx->u.pmutex, &ts);
++}
++
++int
++__gthread_recursive_mutex_timedlock (__gthread_recursive_mutex_t *__mutex,
++				     const __gthread_time_t *abs_timeout)
++{
++  return __gthread_mutex_timedlock ((__gthread_mutex_t *)__mutex, abs_timeout);
++}
++
++/******************************************************************************/
++
++int
++__gthread_cond_init (__gthread_cond_t *__cond)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  return pthread_cond_init (&cond->u.pcond, NULL);
++}
++
++int
++__gthread_cond_signal (__gthread_cond_t *__cond)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  return pthread_cond_signal (&cond->u.pcond);
++}
++
++int
++__gthread_cond_broadcast (__gthread_cond_t *__cond)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  return pthread_cond_broadcast (&cond->u.pcond);
++}
++
++int
++__gthread_cond_wait (__gthread_cond_t *__cond, __gthread_mutex_t *__mutex)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
++  return pthread_cond_wait (&cond->u.pcond, &mx->u.pmutex);
++}
++
++int
++__gthread_cond_wait_recursive (__gthread_cond_t *__cond,
++			       __gthread_recursive_mutex_t *__mutex)
++{
++  return __gthread_cond_wait (__cond, (__gthread_mutex_t *)__mutex);
++}
++
++int
++__gthread_cond_timedwait (__gthread_cond_t *__cond, __gthread_mutex_t *__mutex,
++			  const __gthread_time_t *abs_timeout)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
++  struct timespec ts;
++
++  __gthread_to_timespec (abs_timeout, &ts);
++  return pthread_cond_timedwait (&cond->u.pcond, &mx->u.pmutex, &ts);
++}
++
++int
++__gthread_cond_destroy (__gthread_cond_t *__cond)
++{
++  __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
++  return pthread_cond_destroy (&cond->u.pcond);
++}
++
++/******************************************************************************/
++
+ int
+ __gthread_create (__gthread_t *thread, void *(*func) (void*), void *args)
+ {
+   int err;
+   pthread_t pthread;
+ 
+@@ -227,7 +343,7 @@ __gthread_yield (void)
+   IExec->Reschedule();
+   return 0;
+ }
+ 
+ #ifdef __cplusplus
+ }
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/libgcc/gthr-amigaos-single.c b/libgcc/gthr-amigaos-single.c
+index e19dabfa993b331c651dcb467270f0868935a4a5..37c78f4ad475295d248c9f37d4309ca4c25705cf 100644
+--- a/libgcc/gthr-amigaos-single.c
++++ b/libgcc/gthr-amigaos-single.c
+@@ -1,12 +1,15 @@
+ /**
+  * This is the single-thread implementation of gcc threads abstraction.
+  */
+ 
+ #include "gthr-amigaos.h"
+ 
++#include <errno.h>
++#include <stddef.h>
++
+ #define UNUSED __attribute__((__unused__))
+ 
+ #ifdef __cplusplus
+ extern "C"
+ {
+ #endif
+@@ -14,18 +17,35 @@ extern "C"
+ int
+ __gthread_active_p (void)
+ {
+   return 0;
+ }
+ 
++/* __GTHREADS is defined for every amigaos thread model, so libstdc++'s
++   std::call_once relies on this to run the function.  data1 is the done
++   flag, data2 set while the function runs.  */
+ int
+-__gthread_once (__gthread_once_t *__once UNUSED, void (*__func) (void) UNUSED)
++__gthread_once (__gthread_once_t *__once, void (*__func) (void))
+ {
++  if (__once == NULL || __func == NULL)
++    return EINVAL;
++  if (!__once->data1 && !__once->data2)
++    {
++      __once->data2 = 1;
++      __func ();
++      __once->data1 = 1;
++    }
+   return 0;
+ }
+ 
++void
++__gthread_once_unlock (__gthread_once_t *__once)
++{
++  __once->data2 = 0;
++}
++
+ int UNUSED
+ __gthread_key_create (__gthread_key_t *__key UNUSED, void (*__func) (void *) UNUSED)
+ {
+   return 0;
+ }
+ 
+@@ -133,9 +153,77 @@ __gthread_equal (__gthread_t t1, __gthread_t t2)
+ 
+ __gthread_t __gthread_self (void)
+ {
+   return 0;
+ }
+ 
++int
++__gthread_yield (void)
++{
++  return 0;
++}
++
++int
++__gthread_mutex_timedlock (__gthread_mutex_t *__mutex UNUSED,
++			   const __gthread_time_t *abs_timeout UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_recursive_mutex_timedlock (__gthread_recursive_mutex_t *__mutex UNUSED,
++				     const __gthread_time_t *abs_timeout UNUSED)
++{
++  return 0;
++}
++
++/* With a single thread nobody can signal a condition, so a wait returns at
++   once, which callers must already handle as a spurious wakeup.  */
++int
++__gthread_cond_init (__gthread_cond_t *__cond UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_signal (__gthread_cond_t *__cond UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_broadcast (__gthread_cond_t *__cond UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_wait (__gthread_cond_t *__cond UNUSED,
++		     __gthread_mutex_t *__mutex UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_wait_recursive (__gthread_cond_t *__cond UNUSED,
++			       __gthread_recursive_mutex_t *__mutex UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_timedwait (__gthread_cond_t *__cond UNUSED,
++			  __gthread_mutex_t *__mutex UNUSED,
++			  const __gthread_time_t *abs_timeout UNUSED)
++{
++  return 0;
++}
++
++int
++__gthread_cond_destroy (__gthread_cond_t *__cond UNUSED)
++{
++  return 0;
++}
++
+ #ifdef __cplusplus
+ }
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/libgcc/gthr-amigaos.h b/libgcc/gthr-amigaos.h
+index d10c0be954b3a2d00e0d19205a60375a33a3a94a..d0fc0e6bcbf02eda12dead7e6613719bf627b483 100644
+--- a/libgcc/gthr-amigaos.h
++++ b/libgcc/gthr-amigaos.h
+@@ -23,13 +23,15 @@ typedef struct { long unsigned int id; } __gthread_key_t;
+ /* Should cover at least as much data as the maximum of sizeof(struct SignalSemaphore)
+  * and sizeof(pthread_mutex_t)
+  */
+ typedef struct { char data[48]; } __gthread_mutex_t;
+ typedef struct { char data[48]; } __gthread_recursive_mutex_t;
+ 
+-typedef struct { char data[8]; } __gthread_cond_t;
++/* Large enough for the native condition and clib4's pthread_cond_t
++   (12 or 20 bytes, depending on the clib4 version).  */
++typedef struct { char data[24]; } __gthread_cond_t;
+ 
+ typedef int __gthread_t;
+ typedef struct { int seconds; long nanoseconds;} __gthread_time_t;
+ 
+ #define __GTHREADS 1
+ #define __GTHREADS_CXX0X 1
+-- 
+2.55.0
+
