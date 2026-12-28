@@ -1,0 +1,401 @@
+From 02aa11c8cfdcd6c4deea6a1556b6f6b60c64f047 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 14:20:54 +0100
+Subject: [PATCH 9/9] Match standard module exports to the C runtime
+ declarations
+
+Use the AmigaPorts libstdc++ guards for unavailable C math and conversion functions. GCC 16 otherwise generates a broken std module for the OS4 SDK.
+---
+ libstdc++-v3/src/c++23/std-clib.cc.in | 113 +++++++++++++++++++++++++-
+ 1 file changed, 110 insertions(+), 3 deletions(-)
+
+diff --git a/libstdc++-v3/src/c++23/std-clib.cc.in b/libstdc++-v3/src/c++23/std-clib.cc.in
+index 99ded6fb973d6ce2a13b6d8c313070247fb956ca..8ee3066658f60136ccea09cc6b9d2396c4a7b78c 100644
+--- a/libstdc++-v3/src/c++23/std-clib.cc.in
++++ b/libstdc++-v3/src/c++23/std-clib.cc.in
+@@ -89,89 +89,137 @@ export C_LIB_NAMESPACE
+ 
+ // 28.7.1 <cmath>
+ export C_LIB_NAMESPACE
+ {
+   using std::abs;
+   using std::acos;
++#ifdef _GLIBCXX_HAVE_ACOSF
+   using std::acosf;
++#endif
+   using std::acosh;
+   using std::acoshf;
+   using std::acoshl;
++#ifdef _GLIBCXX_HAVE_ACOSL
+   using std::acosl;
++#endif
+   using std::asin;
++#ifdef _GLIBCXX_HAVE_ASINF
+   using std::asinf;
++#endif
+   using std::asinh;
+   using std::asinhf;
+   using std::asinhl;
++#ifdef _GLIBCXX_HAVE_ASINL
+   using std::asinl;
++#endif
+   using std::atan;
+   using std::atan2;
++#ifdef _GLIBCXX_HAVE_ATAN2F
+   using std::atan2f;
++#endif
++#ifdef _GLIBCXX_HAVE_ATAN2L
+   using std::atan2l;
++#endif
++#ifdef _GLIBCXX_HAVE_ATANF
+   using std::atanf;
++#endif
+   using std::atanh;
+   using std::atanhf;
+   using std::atanhl;
++#ifdef _GLIBCXX_HAVE_ATANL
+   using std::atanl;
++#endif
+   using std::cbrt;
+   using std::cbrtf;
+   using std::cbrtl;
+   using std::ceil;
++#ifdef _GLIBCXX_HAVE_CEILF
+   using std::ceilf;
++#endif
++#ifdef _GLIBCXX_HAVE_CEILL
+   using std::ceill;
++#endif
+   using std::copysign;
+   using std::copysignf;
+   using std::copysignl;
+   using std::cos;
++#ifdef _GLIBCXX_HAVE_COSF
+   using std::cosf;
++#endif
+   using std::cosh;
++#ifdef _GLIBCXX_HAVE_COSHF
+   using std::coshf;
++#endif
++#ifdef _GLIBCXX_HAVE_COSHL
+   using std::coshl;
++#endif
++#ifdef _GLIBCXX_HAVE_COSL
+   using std::cosl;
++#endif
+   using std::double_t;
+   using std::erf;
+   using std::erfc;
+   using std::erfcf;
+   using std::erfcl;
+   using std::erff;
+   using std::erfl;
+   using std::exp;
+   using std::exp2;
+   using std::exp2f;
+   using std::exp2l;
++#ifdef _GLIBCXX_HAVE_EXPF
+   using std::expf;
++#endif
++#ifdef _GLIBCXX_HAVE_EXPL
+   using std::expl;
++#endif
+   using std::expm1;
+   using std::expm1f;
+   using std::expm1l;
+   using std::fabs;
++#ifdef _GLIBCXX_HAVE_FABSF
+   using std::fabsf;
++#endif
++#ifdef _GLIBCXX_HAVE_FABSL
+   using std::fabsl;
++#endif
+   using std::fdim;
+   using std::fdimf;
+   using std::fdiml;
+   using std::float_t;
+   using std::floor;
++#ifdef _GLIBCXX_HAVE_FLOORF
+   using std::floorf;
++#endif
++#ifdef _GLIBCXX_HAVE_FLOORL
+   using std::floorl;
++#endif
+   using std::fma;
+   using std::fmaf;
+   using std::fmal;
+   using std::fmax;
+   using std::fmaxf;
+   using std::fmaxl;
+   using std::fmin;
+   using std::fminf;
+   using std::fminl;
+   using std::fmod;
++#ifdef _GLIBCXX_HAVE_FMODF
+   using std::fmodf;
++#endif
++#ifdef _GLIBCXX_HAVE_FMODL
+   using std::fmodl;
++#endif
+   using std::fpclassify;
+   using std::frexp;
++#ifdef _GLIBCXX_HAVE_FREXPF
+   using std::frexpf;
++#endif
++#ifdef _GLIBCXX_HAVE_FREXPL
+   using std::frexpl;
++#endif
+   using std::hypot;
+   using std::hypotf;
+   using std::hypotl;
+   using std::ilogb;
+   using std::ilogbf;
+   using std::ilogbl;
+@@ -183,14 +231,18 @@ export C_LIB_NAMESPACE
+   using std::islessequal;
+   using std::islessgreater;
+   using std::isnan;
+   using std::isnormal;
+   using std::isunordered;
+   using std::ldexp;
++#ifdef _GLIBCXX_HAVE_LDEXPF
+   using std::ldexpf;
++#endif
++#ifdef _GLIBCXX_HAVE_LDEXPL
+   using std::ldexpl;
++#endif
+ #ifndef STD_COMPAT
+   using std::lerp;
+ #endif
+   using std::lgamma;
+   using std::lgammaf;
+   using std::lgammal;
+@@ -199,34 +251,46 @@ export C_LIB_NAMESPACE
+   using std::llrintl;
+   using std::llround;
+   using std::llroundf;
+   using std::llroundl;
+   using std::log;
+   using std::log10;
++#ifdef _GLIBCXX_HAVE_LOG10F
+   using std::log10f;
++#endif
++#ifdef _GLIBCXX_HAVE_LOG10L
+   using std::log10l;
++#endif
+   using std::log1p;
+   using std::log1pf;
+   using std::log1pl;
+   using std::log2;
+   using std::log2f;
+   using std::log2l;
+   using std::logb;
+   using std::logbf;
+   using std::logbl;
++#ifdef _GLIBCXX_HAVE_LOGF
+   using std::logf;
++#endif
++#ifdef _GLIBCXX_HAVE_LOGL
+   using std::logl;
++#endif
+   using std::lrint;
+   using std::lrintf;
+   using std::lrintl;
+   using std::lround;
+   using std::lroundf;
+   using std::lroundl;
+   using std::modf;
++#ifdef _GLIBCXX_HAVE_MODFF
+   using std::modff;
++#endif
++#ifdef _GLIBCXX_HAVE_MODFL
+   using std::modfl;
++#endif
+   using std::nan;
+   using std::nanf;
+   using std::nanl;
+   using std::nearbyint;
+   using std::nearbyintf;
+   using std::nearbyintl;
+@@ -234,14 +298,18 @@ export C_LIB_NAMESPACE
+   using std::nextafterf;
+   using std::nextafterl;
+   using std::nexttoward;
+   using std::nexttowardf;
+   using std::nexttowardl;
+   using std::pow;
++#ifdef _GLIBCXX_HAVE_POWF
+   using std::powf;
++#endif
++#ifdef _GLIBCXX_HAVE_POWL
+   using std::powl;
++#endif
+   using std::remainder;
+   using std::remainderf;
+   using std::remainderl;
+   using std::remquo;
+   using std::remquof;
+   using std::remquol;
+@@ -256,26 +324,46 @@ export C_LIB_NAMESPACE
+   using std::scalblnl;
+   using std::scalbn;
+   using std::scalbnf;
+   using std::scalbnl;
+   using std::signbit;
+   using std::sin;
++#ifdef _GLIBCXX_HAVE_SINF
+   using std::sinf;
++#endif
+   using std::sinh;
++#ifdef _GLIBCXX_HAVE_SINHF
+   using std::sinhf;
++#endif
++#ifdef _GLIBCXX_HAVE_SINHL
+   using std::sinhl;
++#endif
++#ifdef _GLIBCXX_HAVE_SINL
+   using std::sinl;
++#endif
+   using std::sqrt;
++#ifdef _GLIBCXX_HAVE_SQRTF
+   using std::sqrtf;
++#endif
++#ifdef _GLIBCXX_HAVE_SQRTL
+   using std::sqrtl;
++#endif
+   using std::tan;
++#ifdef _GLIBCXX_HAVE_TANF
+   using std::tanf;
++#endif
+   using std::tanh;
++#ifdef _GLIBCXX_HAVE_TANHF
+   using std::tanhf;
++#endif
++#ifdef _GLIBCXX_HAVE_TANHL
+   using std::tanhl;
++#endif
++#ifdef _GLIBCXX_HAVE_TANL
+   using std::tanl;
++#endif
+   using std::tgamma;
+   using std::tgammaf;
+   using std::tgammal;
+   using std::trunc;
+   using std::truncf;
+   using std::truncl;
+@@ -484,39 +572,45 @@ export C_LIB_NAMESPACE
+   using std::vsscanf;
+ }
+ 
+ // 17.2.2 <cstdlib> [cstdlib.syn]
+ export C_LIB_NAMESPACE
+ {
++#if _GLIBCXX_USE_C99_STDLIB
+   using std::_Exit;
++#endif
+   using std::abort;
+   using std::abs;
+ #ifdef _GLIBCXX_HAVE_ALIGNED_ALLOC
+   using std::aligned_alloc;
+ #endif
+ #ifdef _GLIBCXX_HAVE_AT_QUICK_EXIT
+   using std::at_quick_exit;
+ #endif
+   using std::atexit;
+   using std::atof;
+   using std::atoi;
+   using std::atol;
++#if _GLIBCXX_USE_C99_STDLIB
+   using std::atoll;
++#endif
+   using std::bsearch;
+   using std::calloc;
+   using std::div;
+   using std::div_t;
+   using std::exit;
+   using std::free;
+   using std::getenv;
+   using std::labs;
+   using std::ldiv;
+   using std::ldiv_t;
++#if _GLIBCXX_USE_C99_STDLIB
+   using std::llabs;
+   using std::lldiv;
+   using std::lldiv_t;
++#endif
+   using std::malloc;
+ #ifdef _GLIBCXX_HAVE_MBSTATE_T
+   using std::mblen;
+   using std::mbstowcs;
+   using std::mbtowc;
+ #endif
+@@ -526,20 +620,29 @@ export C_LIB_NAMESPACE
+ #endif
+   using std::rand;
+   using std::realloc;
+   using std::size_t;
+   using std::srand;
+   using std::strtod;
++#if _GLIBCXX_USE_C99_STDLIB || _GLIBCXX_HAVE_STRTOF
+   using std::strtof;
++#endif
+   using std::strtol;
+-#if !defined (__amigaos4__) || !defined (__CLIB2__)
++// Match <cstdlib>.  AmigaOS 4 newlib and clib4 provide strtold.
++#if _GLIBCXX_USE_C99_STDLIB \
++    ? !defined (__amigaos4__) || !defined (__CLIB2__) \
++    : _GLIBCXX_HAVE_STRTOLD
+   using std::strtold;
+ #endif
++#if _GLIBCXX_USE_C99_STDLIB
+   using std::strtoll;
++#endif
+   using std::strtoul;
++#if _GLIBCXX_USE_C99_STDLIB
+   using std::strtoull;
++#endif
+   using std::system;
+ #ifdef _GLIBCXX_USE_WCHAR_T
+   using std::wcstombs;
+   using std::wctomb;
+ #endif
+ }
+@@ -606,15 +709,20 @@ export C_LIB_NAMESPACE
+   using std::c16rtomb;
+   using std::mbrtoc32;
+   using std::c32rtomb;
+ #endif
+ }
+ 
+-#if _GLIBCXX_USE_WCHAR_T
+ // 23.5.4 <cwchar>
+ export C_LIB_NAMESPACE
++{
++  using std::mbstate_t;
++}
++
++#if _GLIBCXX_USE_WCHAR_T
++export C_LIB_NAMESPACE
+ {
+   using std::btowc;
+   using std::fgetwc;
+   using std::fgetws;
+   using std::fputwc;
+   using std::fputws;
+@@ -624,13 +732,12 @@ export C_LIB_NAMESPACE
+   using std::getwc;
+   using std::getwchar;
+   using std::mbrlen;
+   using std::mbrtowc;
+   using std::mbsinit;
+   using std::mbsrtowcs;
+-  using std::mbstate_t;
+   using std::putwc;
+   using std::putwchar;
+   using std::size_t;
+   using std::swprintf;
+   using std::swscanf;
+   using std::tm;
+-- 
+2.55.0
+
