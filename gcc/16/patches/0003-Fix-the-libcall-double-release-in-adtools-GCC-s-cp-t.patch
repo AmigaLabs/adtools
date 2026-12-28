@@ -1,7 +1,7 @@
 From 69ba47a3d8814d150f1ac1468369caab7a1b71e1 Mon Sep 17 00:00:00 2001
 From: Georgios Sokianos <walkero@gmail.com>
 Date: Sat, 26 Dec 2026 21:43:43 +0000
-Subject: [PATCH 03/13] Fix the libcall double release in adtools GCC's
+Subject: [PATCH 03/14] Fix the libcall double release in adtools GCC's
  cp/typeck.cc
 
 ---

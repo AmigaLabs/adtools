@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 #include <proto/dos.h>
@@ -40,6 +41,30 @@ static void test_spurious_wake(bool timed) {
 		std::abort();
 }
 
+// A failed self-join must leave the worker joinable by its parent.
+static void test_self_join() {
+	std::mutex mutex;
+	std::condition_variable done;
+	bool checked = false;
+	std::unique_lock<std::mutex> lock(mutex);
+	std::thread worker([&] {
+		// Wait until the parent has finished constructing worker.
+		std::lock_guard<std::mutex> guard(mutex);
+		try {
+			worker.join();
+			std::abort();
+		} catch (const std::system_error& e) {
+			if (e.code() != std::errc::resource_deadlock_would_occur)
+				std::abort();
+		}
+		checked = true;
+		done.notify_one();
+	});
+	done.wait(lock, [&] { return checked; });
+	lock.unlock();
+	worker.join();
+}
+
 int main(int argc, char **) {
 	// Exercise each operation before std::thread initializes the task list.
 	// Run with an argument to test notify_one first.
@@ -54,6 +79,7 @@ int main(int argc, char **) {
 
 	test_spurious_wake(false);
 	test_spurious_wake(true);
+	test_self_join();
 
 	std::thread t1(call_from_thread);
 	std::cout << "Start join" << std::endl;
