@@ -1,7 +1,7 @@
 From 803626cdc004755d4aaf976dec05a24261428150 Mon Sep 17 00:00:00 2001
 From: derfsss <45050602+derfsss@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 10:10:22 +0000
-Subject: [PATCH 3/3] libgcc: Clean up thread-specific data when an AmigaOS
+Subject: [PATCH 4/4] libgcc: Clean up thread-specific data when an AmigaOS
  thread ends
 
 The entries for thread-specific data are found by the address of the task.
