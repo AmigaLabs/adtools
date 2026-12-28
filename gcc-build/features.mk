@@ -20,8 +20,9 @@ FEATURES+=--enable-threads=amigaos --enable-lto
 # through __gthread_cond_timedwait().
 export glibcxx_cv_PTHREAD_COND_CLOCKWAIT=no
 
-# Check, if major version is greater than or equals to 11
-ifeq ($(shell test $(MAJOR_VERSION) -ge 11; echo $$?), 0)
+# Keep the old ports unchanged. GCC 16 builds the C++ module mapper
+# for both the cross compiler and native AmigaOS 4.
+ifneq ($(filter 11 12 13 14 15,$(MAJOR_VERSION)),)
 FEATURES+=--disable-c++tools
 endif
 endif
