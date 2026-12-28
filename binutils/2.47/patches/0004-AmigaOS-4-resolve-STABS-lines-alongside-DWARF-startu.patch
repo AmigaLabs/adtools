@@ -1,7 +1,7 @@
 From 5eee806a5038d1b0f042443ab1ed3ef1db532b66 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 17:38:36 +0100
-Subject: [PATCH 4/4] AmigaOS 4: resolve STABS lines alongside DWARF startup
+Subject: [PATCH 4/5] AmigaOS 4: resolve STABS lines alongside DWARF startup
  code
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
