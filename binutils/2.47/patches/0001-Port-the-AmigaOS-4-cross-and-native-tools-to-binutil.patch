@@ -1,4 +1,4 @@
-From 8b5ea409e422ca58a80d95d85b94fb3c781966c9 Mon Sep 17 00:00:00 2001
+From d169e2ad454c9752a37cc63ec54a817b9c1a7818 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 13:54:33 +0100
 Subject: [PATCH] Port the AmigaOS 4 cross and native tools to binutils 2.47
@@ -36,6 +36,7 @@ This series targets binutils. The native GDB port is separate.
  binutils/readelf.c                            |  15 +
  binutils/size.c                               |   4 +
  binutils/strings.c                            |   4 +
+ binutils/testsuite/lib/binutils-common.exp    |   3 +-
  binutils/version.c                            |  13 +
  elfcpp/powerpc.h                              |   6 +
  gas/Makefile.am                               |   1 +
@@ -70,7 +71,7 @@ This series targets binutils. The native GDB port is separate.
  libiberty/lbasename.c                         |  17 +
  libiberty/make-temp-file.c                    |   4 +-
  libiberty/pex-amigaos.c                       | 325 ++++++++++++++++++
- 57 files changed, 1095 insertions(+), 57 deletions(-)
+ 58 files changed, 1097 insertions(+), 58 deletions(-)
  copy bfd/{init.c => elf-amigaos.c} (58%)
  copy gdb/testsuite/gdb.base/dso2dso-dso1.h => bfd/elf-amigaos.h (73%)
  create mode 100644 gas/config/te-amigaos.h
@@ -1417,6 +1418,26 @@ index 0d220c7f79c2c3cd1244318f495834ecd5dff0e5..60a1f41724fc08331bc57ebd95cb4f0a
    int numeric_opt = 0;
  
    setlocale (LC_ALL, "");
+diff --git a/binutils/testsuite/lib/binutils-common.exp b/binutils/testsuite/lib/binutils-common.exp
+index 48c6f46bd1cdaa965390b5810afbe33675bf0ac7..d2a7f3da5f4d8f9dbbeeabfc573cf494563b4029 100644
+--- a/binutils/testsuite/lib/binutils-common.exp
++++ b/binutils/testsuite/lib/binutils-common.exp
+@@ -28,13 +28,14 @@ proc is_elf_format {} {
+     }
+ # vxworks (and windiss) excluded due to number of ELF tests that need
+ # modifying to pass on those targets.
+ #	 && ![istarget *-*-vxworks*]
+ #	 && ![istarget *-*-windiss*]
+ 
+-    if {    ![istarget *-*-chorus*]
++    if {    ![istarget powerpc*-*-amigaos*]
++	 && ![istarget *-*-chorus*]
+ 	 && ![istarget *-*-eabi*]
+ 	 && ![istarget *-*-*elf*]
+ 	 && ![istarget *-*-*freebsd*]
+ 	 && ![istarget *-*-fuchsia*]
+ 	 && ![istarget *-*-gnu*]
+ 	 && ![istarget *-*-haiku*]
 diff --git a/binutils/version.c b/binutils/version.c
 index 378c96ab9247a6e6201cc1a8c1b81894a028b0f4..2dc853cea920c8fae421bedb820f820a108ca287 100644
 --- a/binutils/version.c
@@ -1728,26 +1749,26 @@ index 0000000000000000000000000000000000000000..a3fcd6465cec0f54c5580a82c97147e0
 +	.section .sdata,"aw"
 +x:	.long 0, 0, 0
 diff --git a/gas/testsuite/gas/ppc/ppc.exp b/gas/testsuite/gas/ppc/ppc.exp
-index 70129b65e52980ce0cd62668993ff3a05a4f139e..6ac45027f5ad137c4cc1bb14070d85576a70ad52 100644
+index 70129b65e52980ce0cd62668993ff3a05a4f139e..b2f65dad11880fc7d1302afba04d3e770ecdb951 100644
 --- a/gas/testsuite/gas/ppc/ppc.exp
 +++ b/gas/testsuite/gas/ppc/ppc.exp
-@@ -50,12 +50,16 @@ if { [is_xcoff_format] } then {
-     run_dump_test "test2xcoff32"
-     run_dump_test "altivec_xcoff"
-     run_dump_test "altivec_xcoff64"
-     run_dump_test "groupnop"
+@@ -69,12 +69,16 @@ if { [istarget powerpc64*-*-*] || [istarget *-*-elf64*]} then {
+ } else {
+     run_dump_test "astest"
+     run_dump_test "astest2"
+     run_dump_test "test1elf32"
  }
  
 +if { [istarget powerpc*-*-amigaos*] } then {
 +    run_dump_test "amigaos-brel"
 +}
 +
- # These tests are currently ELF specific, only because nobody has
- # converted them to look for XCOFF relocations.
- if { ![is_elf_format] } then {
-     return
- }
- 
+ run_dump_test "common"
+ run_dump_test "476"
+ run_dump_test "a2"
+ run_dump_test "be"
+ run_dump_test "le_error"
+ run_dump_test "pr21303"
 diff --git a/include/elf/amigaos.h b/include/elf/amigaos.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..2cbcd490a300f0248aecf2ca6d50865181a3c1f0
