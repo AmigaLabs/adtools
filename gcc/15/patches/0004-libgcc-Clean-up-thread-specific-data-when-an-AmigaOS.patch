@@ -1,0 +1,154 @@
+From 803626cdc004755d4aaf976dec05a24261428150 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:10:22 +0000
+Subject: [PATCH 4/4] libgcc: Clean up thread-specific data when an AmigaOS
+ thread ends
+
+The entries for thread-specific data are found by the address of the task.
+They stayed in the list with their old values when a thread had ended. The
+next thread often gets the same address, and then found and freed memory
+that had been freed already. Programs with thread_local variables got wrong
+values, hung or crashed.
+
+When a thread ends, now:
+- a value is cleared before its destructor is called
+- keys without a destructor are cleared, too
+- newer keys come first. The memory of thread_local objects belongs to the
+  key of emutls.c, which is older than the key that calls their destructors
+- values that a destructor sets again are destroyed as well, in the same order
+- the entries are removed from the list and given back to the pool
+
+The semaphore isn't held any more while a destructor runs.
+---
+ libgcc/gthr-amigaos-native.c | 83 ++++++++++++++++++++++++++++--------
+ 1 file changed, 66 insertions(+), 17 deletions(-)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index e5aa8c93a493cee1129602bdacffcd4550540274..c257845539e2a441e19cd2f568394dbe123cd3d7 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -326,12 +326,77 @@ static keyentry_t *find_keyentry (int id, struct Task *task)
+           break;
+       entry = entry->next;
+     }
+   return entry;
+ }
+ 
++/**
++ * Call the destructors for the values of a task that is about to end, and
++ * remove all its entries. A later task can have the same address and must not
++ * find them.
++ */
++static void destroy_keyentries (struct Task *task)
++{
++  int i, calls = 0;
++
++  /* No key was ever created */
++  if (!keystore)
++    return;
++
++  iexec->ObtainSemaphore (&keystore->sem);
++
++  /* Newest key first. The memory of thread_local objects belongs to a key that
++   * is older than the one that calls their C++ destructors.
++   */
++  i = keystore->num_key_entries - 1;
++  while (i >= 0 && calls < 16 * keystore->num_key_entries)
++    {
++      void (*destroy)(void *) = keystore->keys[i].destroy;
++      keyentry_t *entry = find_keyentry (i, task);
++      void *data;
++
++      if (!destroy || !entry || !entry->data)
++        {
++          i--;
++          continue;
++        }
++
++      data = (void *)entry->data;
++      entry->data = NULL;
++
++      /* Other threads can go on while the destructor runs */
++      iexec->ReleaseSemaphore (&keystore->sem);
++      destroy (data);
++      iexec->ObtainSemaphore (&keystore->sem);
++
++      /* It can have set values again, also those of newer keys, so start over.
++       * The limit is for destructors that always do that.
++       */
++      calls++;
++      i = keystore->num_key_entries - 1;
++    }
++
++  for (i = 0; i < keystore->num_key_entries; i++)
++    {
++      keyentry_t **link = &keystore->keys[i].first;
++      while (*link)
++        {
++          keyentry_t *entry = *link;
++          if (entry->task == task)
++            {
++              *link = entry->next;
++              iexec->ItemPoolFree (keystore->keyentry_pool, entry);
++              break;
++            }
++          link = &entry->next;
++        }
++    }
++
++  iexec->ReleaseSemaphore (&keystore->sem);
++}
++
+ void *
+ __gthread_getspecific (__gthread_key_t __key)
+ {
+   struct Task *this_task;
+   keyentry_t *entry;
+ 
+@@ -547,13 +612,12 @@ bailout:
+ }
+ 
+ static int __gthread_entry(STRPTR args UNUSED, int32 length UNUSED, APTR execbase UNUSED)
+ {
+   struct Task *task;
+   threadentry_t *thr;
+-  int i;
+ 
+   /* Initialize libs */
+   __gthread_once (&libs_once, init_libs);
+ 
+   task = iexec->FindTask (NULL);
+   thr = (threadentry_t *)((struct Process*)task)->pr_Task.tc_UserData;
+@@ -561,28 +625,13 @@ static int __gthread_entry(STRPTR args UNUSED, int32 length UNUSED, APTR execbas
+   /* Wait for the parent task to enqueue the process in the global list */
+   while (!(iexec->Wait (SIGBREAKF_CTRL_F) & SIGBREAKF_CTRL_F));
+ 
+   thr->result = thr->entry(thr->args);
+ 
+   /* Invoke destructors of all non-NULL thread specifics */
+-  iexec->ObtainSemaphore (&keystore->sem);
+-  for (i = 0; i < keystore->num_key_entries; i++)
+-    {
+-      void (*destroy)(void *);
+-      keyentry_t *key;
+-
+-      if (!(destroy = keystore->keys[i].destroy))
+-        continue;
+-
+-      if (!(key = find_keyentry (i, task)))
+-        continue;
+-
+-      if (key->data)
+-        destroy ((void *)key->data);
+-    }
+-  iexec->ReleaseSemaphore (&keystore->sem);
++  destroy_keyentries (task);
+ 
+   __gthread_close_timer (thr);
+ 
+   thr->finished = 1;
+   return 0;
+ }
+-- 
+2.49.0.windows.1
+
