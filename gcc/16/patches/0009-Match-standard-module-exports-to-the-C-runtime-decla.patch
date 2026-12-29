@@ -1,7 +1,7 @@
 From 02aa11c8cfdcd6c4deea6a1556b6f6b60c64f047 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 14:20:54 +0100
-Subject: [PATCH 09/22] Match standard module exports to the C runtime
+Subject: [PATCH 09/23] Match standard module exports to the C runtime
  declarations
 
 Use the AmigaPorts libstdc++ guards for unavailable C math and conversion functions. GCC 16 otherwise generates a broken std module for the OS4 SDK.

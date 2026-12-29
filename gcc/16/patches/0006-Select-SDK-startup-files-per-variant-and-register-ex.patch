@@ -1,7 +1,7 @@
 From 282256c2a16570c89b35d91344ca638be7624dca Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 13:51:30 +0100
-Subject: [PATCH 06/22] Select SDK startup files per variant and register
+Subject: [PATCH 06/23] Select SDK startup files per variant and register
  exception frames
 
 Adapt the Newlib search paths and clib2/Newlib exception registration from AmigaPorts/gcc fc80ca0c5. SDK 54.25 only ships a subset of the startup files in the baserel and small-data directories. Fall back per file and keep the clib4 startup registration.
