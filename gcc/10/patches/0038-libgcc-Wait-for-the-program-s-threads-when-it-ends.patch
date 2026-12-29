@@ -1,0 +1,127 @@
+From cfff9d19ad7b48e0cf43c2f4b6b4db683bec8f68 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:11:59 +0000
+Subject: [PATCH] libgcc: Wait for the program's threads when it ends
+
+A program that returned from main(), or called exit(), while one of its
+std::threads was still running crashed in that thread a moment later:
+the C library frees the program's memory and AmigaOS unloads its code.
+
+The destructor that closes dos.library now first waits until every
+thread started by __gthread_create() has returned from its function.
+A task can't be ended from outside on AmigaOS, so a thread that never
+ends keeps the program from ending, as it did before.
+
+__gthread_join() on the calling thread returns EDEADLK instead of
+waiting for ever; libstdc++ turns that into std::system_error.
+
+The same patch for the GCC 8, 9, 10, 11, 13 and 15 series.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ libgcc/gthr-amigaos-native.c | 47 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index afd9227cdc0cd8a0d0d7629ebbadc550334bdebd..4372f73ce4b6110a3132a4515ea24349603e51d9 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -91,24 +91,27 @@ static void init_libs(void)
+   struct ExecBase *SysBase = *(struct ExecBase **)4;
+   iexec = (struct ExecIFace *)SysBase->MainInterface;
+   DOSBase = iexec->OpenLibrary("dos.library", 0);
+   idos = (struct DOSIFace *)iexec->GetInterface(DOSBase, "main", 1, NULL);
+ }
+ 
++static void wait_for_threads(void);
++
+ /**
+- * Give back what init_libs() took, when the program ends.  The pointers stay
+- * as they are: destructors that run after this one, and threads that are
+- * still alive, go on using them, and dos.library never leaves memory.
++ * When the program ends: wait for its threads, then give back what
++ * init_libs() took.  The pointers stay as they are: destructors that run
++ * after this one go on using them, and dos.library never leaves memory.
+  */
+ static void __attribute__((destructor)) exit_libs(void)
+ {
+   static int done;
+ 
+   if (idos && !done)
+   {
+     done = 1;
++    wait_for_threads();
+     iexec->DropInterface((struct Interface *)idos);
+     iexec->CloseLibrary(DOSBase);
+   }
+ }
+ 
+ /******************************************************************************/
+@@ -658,12 +661,46 @@ static void init_threadstore (void)
+ bailout:
+   if (threadstore)
+     iexec->FreeVec (threadstore);
+   threadstore = NULL;
+ }
+ 
++/**
++ * Wait until every thread that __gthread_create() has started has returned
++ * from its function, except the caller.  The C library frees the program's
++ * memory and AmigaOS unloads its code when the program ends, and a thread
++ * that still runs then crashes.  A task can't be ended from outside, so all
++ * that can be done is to wait: a thread that never ends keeps the program.
++ */
++static void wait_for_threads(void)
++{
++  struct Process *me;
++
++  if (!threadstore)
++    return;
++
++  me = (struct Process *)iexec->FindTask (NULL);
++
++  for (;;)
++    {
++      threadentry_t *thr;
++      int running = 0;
++
++      iexec->ObtainSemaphore (&threadstore->sem);
++      for (thr = threadstore->threads; thr; thr = thr->next)
++        if (!thr->foreign && !thr->finished && thr->process && thr->process != me)
++          running++;
++      iexec->ReleaseSemaphore (&threadstore->sem);
++
++      if (!running)
++        break;
++
++      idos->Delay (1);
++    }
++}
++
+ static int __gthread_entry(STRPTR args UNUSED, int32 length UNUSED, APTR execbase UNUSED)
+ {
+   struct Task *task;
+   threadentry_t *thr;
+ 
+   /* Initialize libs */
+@@ -800,12 +837,16 @@ __gthread_join (__gthread_t thread, void **value_ptr)
+   /* Initialize libs */
+   __gthread_once (&libs_once, init_libs);
+ 
+   if (!(thr = find_threadentry_by_id (thread)))
+     return ESRCH;
+ 
++  /* It would wait for itself for ever */
++  if (thr->process == (struct Process *)iexec->FindTask (NULL))
++    return EDEADLK;
++
+   /* FIXME: This is very ugly, use SIGF_SINGLE */
+   while (!thr->finished)
+     idos->Delay (1);
+ 
+   if (value_ptr)
+     *value_ptr = thr->result;
+-- 
+2.53.0
+

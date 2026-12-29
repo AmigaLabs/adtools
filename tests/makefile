@@ -15,6 +15,7 @@ TESTS = \
 	test-thread-exit \
 	test-condition-variable \
 	test-timed-mutex \
+	test-thread-end \
 	test-wchar \
 	test-pthread-option
 
@@ -53,6 +54,11 @@ test-condition-variable: test-condition-variable.cpp
 # Doesn't link without the patch "Add the timed locks of std::timed_mutex for
 # AmigaOS threads".
 test-timed-mutex: test-timed-mutex.cpp
+	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
+
+# Cases 1 and 4 crash, and case 5 never returns, without the patch "Wait for the
+# program's threads when it ends".
+test-thread-end: test-thread-end.cpp
 	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
 
 test-wchar: test-wchar.cpp
