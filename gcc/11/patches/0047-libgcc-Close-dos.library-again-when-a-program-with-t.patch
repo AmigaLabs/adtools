@@ -1,0 +1,56 @@
+From 9b65226211e303d169d001b2b1326a0dba433e39 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:25:47 +0000
+Subject: [PATCH] libgcc: Close dos.library again when a program with threads
+ ends
+
+init_libs () in gthr-amigaos-native.c opens dos.library and gets its main
+interface the first time a __gthread function is used.  Nothing gave them
+back, so every C++ program linked with -athread=native left dos.library open
+once more: libstdc++ uses __gthread_once () on its own, no thread needs to
+be started.
+
+A destructor drops the interface and closes the library.  The pointers
+stay set, because destructors of the program can run after this one and
+threads can still be alive; dos.library itself never leaves memory.
+---
+ libgcc/gthr-amigaos-native.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index 546c0ac73603fe78e9250c410592217ba1180d51..f79607c02be1ac96d3002da1ffba157b8cbc7719 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -91,12 +91,29 @@ static void init_libs(void)
+   struct ExecBase *SysBase = *(struct ExecBase **)4;
+   iexec = (struct ExecIFace *)SysBase->MainInterface;
+   DOSBase = iexec->OpenLibrary("dos.library", 0);
+   idos = (struct DOSIFace *)iexec->GetInterface(DOSBase, "main", 1, NULL);
+ }
+ 
++/**
++ * Give back what init_libs() took, when the program ends.  The pointers stay
++ * as they are: destructors that run after this one, and threads that are
++ * still alive, go on using them, and dos.library never leaves memory.
++ */
++static void __attribute__((destructor)) exit_libs(void)
++{
++  static int done;
++
++  if (idos && !done)
++  {
++    done = 1;
++    iexec->DropInterface((struct Interface *)idos);
++    iexec->CloseLibrary(DOSBase);
++  }
++}
++
+ /******************************************************************************/
+ 
+ /* We keep the entries of each key organized as a single linked list */
+ struct threadentry
+ {
+   struct threadentry *next;
+-- 
+2.53.0
+
