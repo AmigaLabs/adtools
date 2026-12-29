@@ -1,0 +1,63 @@
+From 96022bdfb6376531a25bc0874b3bdeb70e155fdc Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:39:32 +0000
+Subject: [PATCH] libiberty: Match the types of pex_funcs on AmigaOS
+
+open_write () didn't take the "append" argument, and wait () had the
+wrong types.  GCC 15 refuses to compile that.  adtools' own GCC 15 has
+the same change in its copy of the file.
+---
+ libiberty/pex-amigaos.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/libiberty/pex-amigaos.c b/libiberty/pex-amigaos.c
+index 0c61a10..08f0f6f 100644
+--- a/libiberty/pex-amigaos.c
++++ b/libiberty/pex-amigaos.c
+@@ -47,14 +47,14 @@ extern int errno;
+ #endif
+ 
+ static int pex_amiga_open_read (struct pex_obj *, const char *, int);
+-static int pex_amiga_open_write (struct pex_obj *, const char *, int);
++static int pex_amiga_open_write (struct pex_obj *, const char *, int, int);
+ static pid_t pex_amiga_exec_child (struct pex_obj *, int, const char *,
+ 				 char * const *, char * const *,
+ 				 int, int, int, int,
+ 				 const char **, int *);
+ static int pex_amiga_close (struct pex_obj *, int);
+-static int pex_amiga_wait (struct pex_obj *, long, int *, struct pex_time *,
+-			   int, const char **, int *);
++static pid_t pex_amiga_wait (struct pex_obj *, pid_t, int *, struct pex_time *,
++			     int, const char **, int *);
+ static FILE *pex_amiga_fdopenr (struct pex_obj *, int, int);
+ static FILE *pex_amiga_fdopenw (struct pex_obj *, int, int);
+ 
+@@ -96,11 +96,12 @@ pex_amiga_open_read (struct pex_obj *obj ATTRIBUTE_UNUSED, const char *name,
+ 
+ static int
+ pex_amiga_open_write (struct pex_obj *obj ATTRIBUTE_UNUSED, const char *name,
+-		     int binary ATTRIBUTE_UNUSED)
++		     int binary ATTRIBUTE_UNUSED, int append)
+ {
+   /* Note that we can't use O_EXCL here because gcc may have already
+      created the temporary file via make_temp_file.  */
+-  return open (name, O_WRONLY | O_CREAT | O_TRUNC);
++  return open (name, O_WRONLY | O_CREAT
++		     | (append ? O_APPEND : O_TRUNC), 0666);
+ }
+ 
+ /* Close a file.  */
+@@ -307,8 +308,8 @@ pex_amiga_fdopenw (struct pex_obj *obj ATTRIBUTE_UNUSED, int fd,
+    has already completed, and we just need to return the exit
+    status.  */
+ 
+-static int
+-pex_amiga_wait (struct pex_obj *obj, long pid, int *status,
++static pid_t
++pex_amiga_wait (struct pex_obj *obj, pid_t pid, int *status,
+ 		struct pex_time *time, int done ATTRIBUTE_UNUSED,
+ 		const char **errmsg ATTRIBUTE_UNUSED,
+ 		int *err ATTRIBUTE_UNUSED)
+-- 
+2.49.0.windows.1
+
