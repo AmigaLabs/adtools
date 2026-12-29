@@ -1,0 +1,152 @@
+From f7eeca15b84d6afe06b0a2b03177711101af3d50 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:40:14 +0000
+Subject: [PATCH 10/13] gdb: Keep breakpoints out of AmigaOS itself
+
+AmigaOS shares the code of the system between all tasks.  A breakpoint
+there stops every task that comes along, the file system and GDB included,
+and the machine with them.
+
+"next", "step" and "stepi" did that when the program was at a call of a
+system function, for instance IDOS->Delay ().  GDB steps by putting a
+breakpoint at each place where the instruction can go on, and for a call
+that is the first instruction of the function called.
+
+* A branch that leaves the program's own code is not followed.  A call is
+  stepped over: the breakpoint after it is enough.  For a jump, the
+  breakpoint goes where the function returns to, if that is in the program.
+* When the task itself is outside the program, the only breakpoint goes
+  where it returns into the program.
+* The target refuses every other breakpoint outside the program, such as
+  "break *<address in the kernel>", with an error.
+* No breakpoint is put behind an unconditional jump ("b", "blr", "bctr"),
+  where execution never gets, nor at an address outside the program's
+  sections: such a jump can be the last instruction of the code, as in
+  newlib's call stub, and the breakpoint behind it could not be written.
+---
+ gdb/ppc-amigaos-nat.c  | 14 +++++++++
+ gdb/ppc-amigaos-tdep.c | 69 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 6ddd6fb7..1cb40596 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -178,6 +178,20 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	
+ 	ptid_t wait (ptid_t, struct target_waitstatus *, target_wait_flags) override;
+ 
++	/* AmigaOS shares the code of the system between all tasks.  A breakpoint in
++	   there stops every task that comes along, the file system and GDB included,
++	   and the machine with them.  So breakpoints go into the program only.  */
++	int insert_breakpoint (struct gdbarch *gdbarch,struct bp_target_info *bp_tgt) override
++	{
++		if (!find_pc_section (bp_tgt->reqstd_address))
++		{
++			IExec->DebugPrintF("[GDB] breakpoint at %p is outside the program: refused\n",(APTR)bp_tgt->reqstd_address);
++			return EIO;
++		}
++
++		return inf_child_target::insert_breakpoint (gdbarch,bp_tgt);
++	}
++
+ 	void fetch_registers (struct regcache *, int) override;	
+ 	void store_registers (struct regcache *, int) override;
+ 
+diff --git a/gdb/ppc-amigaos-tdep.c b/gdb/ppc-amigaos-tdep.c
+index d564326e..97707f96 100644
+--- a/gdb/ppc-amigaos-tdep.c
++++ b/gdb/ppc-amigaos-tdep.c
+@@ -21,6 +21,7 @@
+ #include "gdbcore.h"
+ #include "gdbarch.h"
+ #include "ppc-tdep.h"
++#include "objfiles.h"
+ 
+ static int
+ ppc_amigaos_has_shared_address_space (struct gdbarch *gdbarch)
+@@ -93,6 +94,42 @@ ppc_amigaos_software_single_step (struct regcache *regcache)
+ 
+   loc = regcache_read_pc (regcache);
+ 
++  /* The task is inside a function of the system, for instance because GDB
++     has suspended it there when another task stopped.  The only safe place
++     for a breakpoint is where it comes back into the program.  */
++  if (find_pc_section (loc) == NULL)
++    {
++      ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (gdbarch);
++      CORE_ADDR back = regcache_raw_get_unsigned (regcache, tdep->ppc_lr_regnum) & ~3;
++      std::vector<CORE_ADDR> pcs;
++
++      if (find_pc_section (back) == NULL)
++	{
++	  CORE_ADDR frame = regcache_raw_get_unsigned (regcache, tdep->ppc_gp0_regnum + 1);
++	  gdb_byte buf[4];
++
++	  back = 0;
++	  for (ii = 0; ii < 64 && back == 0; ii++)
++	    {
++	      CORE_ADDR next, lr;
++
++	      if (target_read_memory (frame, buf, 4) != 0)
++		break;
++	      next = extract_unsigned_integer (buf, 4, byte_order);
++	      if (next <= frame || target_read_memory (next + 4, buf, 4) != 0)
++		break;
++	      frame = next;
++	      lr = extract_unsigned_integer (buf, 4, byte_order) & ~3;
++	      if (find_pc_section (lr) != NULL)
++		back = lr;
++	    }
++	}
++
++      if (back != 0)
++	pcs.push_back (back);
++      return pcs;
++    }
++
+   insn = read_memory_integer (loc, 4, byte_order);
+ 
+   std::vector<CORE_ADDR> next_pcs = ppc_deal_with_atomic_sequence (regcache);
+@@ -103,6 +140,38 @@ ppc_amigaos_software_single_step (struct regcache *regcache)
+   opcode = insn >> 26;
+   breaks[1] = branch_dest (regcache, opcode, insn, loc, breaks[0]);
+ 
++  /* The functions of the system are shared by all tasks.  A breakpoint in
++     there is hit by every task that comes along, GDB itself included.  So
++     a branch that leaves the program isn't followed: a call is stepped
++     over, and a jump is taken up again where it returns to.  */
++  if (breaks[1] != (CORE_ADDR) -1 && find_pc_section (breaks[1]) == NULL)
++    {
++      if (insn & 1)
++	breaks[1] = -1;
++      else
++	{
++	  ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (gdbarch);
++	  CORE_ADDR lr = regcache_raw_get_unsigned (regcache, tdep->ppc_lr_regnum) & ~3;
++
++	  breaks[1] = find_pc_section (lr) != NULL ? lr : (CORE_ADDR) -1;
++	}
++    }
++
++  /* Execution doesn't reach the next instruction after an unconditional
++     branch that isn't a call: "b", and "blr" or "bctr" with "branch always".
++     Such a branch can be the last instruction of the program's code, with
++     nothing mapped behind it.  */
++  if (!(insn & 1)
++      && (opcode == 18
++	  || (((insn >> 21) & 0x14) == 0x14
++	     && (opcode == 16
++		 || (opcode == 19
++		     && (((insn >> 1) & 0x3ff) == 16
++			 || ((insn >> 1) & 0x3ff) == 528))))))
++    breaks[0] = -1;
++  else if (find_pc_section (breaks[0]) == NULL)
++    breaks[0] = -1;
++
+   /* Don't put two breakpoints on the same address.  */
+   if (breaks[1] == breaks[0])
+     breaks[1] = -1;
+-- 
+2.53.0
+

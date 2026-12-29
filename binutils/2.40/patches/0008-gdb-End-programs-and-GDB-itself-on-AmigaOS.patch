@@ -1,0 +1,601 @@
+From 7090edc23e5d6febef1f325ad4bcbd19da29a64e Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:07:21 +0000
+Subject: [PATCH 8/8] gdb: End programs, and GDB itself, on AmigaOS
+
+GDB never quit.  AmigaOS keeps a process until its child processes have
+ended, and both GDB's worker threads and the program being debugged are
+child processes.
+
+- On exit, end the program that is being debugged and the worker threads.
+- kill() removed the debug hook and let the program go on.  Now a program
+  that GDB has started returns from main (), so that the C library ends
+  its threads, or else from a function around its entry point.  If it is
+  in a system function, that finishes first.
+- Let DOS unload the program (NP_FreeSeglist).  NP_FinalCode is called
+  before DOS waits for the program's child processes, so they could still
+  be running the code that GDB unloaded.
+- When a program has ended, remove the breakpoints before that, and don't
+  touch its task afterwards.
+- Wait until the new process has suspended itself.  RestartTask() does
+  nothing before that, and the program never started.
+- Take the debug hook off when a program has ended, and let the hook
+  outlive GDB.  The system calls it when a task is removed, which can be
+  after GDB has quit, and tasks that the program creates inherit it.
+  That crashed the system's reaper.task.
+- Let the program wait for its own child processes, and send them Ctrl-C
+  on "kill".  In our tests they were still running after GDB had ended
+  the program, whose code they run.  Why AmigaOS didn't hold the
+  program back there, as it does without GDB, isn't known.
+- Implement detach(), and don't kill an attached program on "quit".
+- Ignore messages that are left from an earlier program.
+
+A program whose threads or child processes never end can't be ended, with
+or without GDB.  GDB then waits, and says so.
+---
+ gdb/ppc-amigaos-nat.c | 410 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 375 insertions(+), 35 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index fba60d0b..6ddd6fb7 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -30,6 +30,8 @@
+ #include "ppc-tdep.h"
+ #include "gdbsupport/ptid.h"
+ #include "gdbsupport/gdb_wait.h"
++#include "gdbsupport/thread-pool.h"
++#include "breakpoint.h"
+ 
+ #include <proto/dos.h>
+ #include <proto/exec.h>
+@@ -91,6 +93,17 @@ static VOID amigaos_debug_kill ( int32 return_code,struct debugger_message *dmsg
+ static ULONG amigaos_debug_callback (struct Hook *, struct Task *, struct KernelDebugMessage *);
+ static int trap_to_signal(struct ExceptionContext *context, uint32 flags);
+ void ppc_amigaos_relocate_sections (const char *exec_file,BPTR exec_seglist);
++static int32 amigaos_debug_start (STRPTR args,int32 length,struct ExecBase *execbase);
++static void amigaos_debug_abort ();
++
++/* How long to wait for the program being debugged, in ticks (1/50 s) */
++#define PROCESS_TIMEOUT 500
++
++/* The program's own entry point, and the way back out of it */
++static int32 (*inferior_entry) (STRPTR,int32,struct ExecBase *);
++static void *inferior_exit_buf[5];
++static volatile bool inferior_entered;
++static volatile bool inferior_abort;
+ 
+ #define MAX_DEBUG_MESSAGES 20
+ 
+@@ -106,6 +119,16 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 
+ 	struct amigaos_debug_hook_data	amigaos_debug_hook_data;
+ 
++	/* Set when a task has got the hook */
++	bool							amigaos_debug_hook_used = false;
++
++	/* Set while a process that we have created exists */
++	struct debugger_message *		amigaos_death_message = NULL;
++
++	struct debugger_message *wait_for_process (bool death,int ticks);
++	void process_ended (struct debugger_message *message);
++	void end_process ();
++
+ 	/**
+ 	 * Get an empty message and initialize it.
+ 	 *
+@@ -167,17 +190,7 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 		return true;
+ 	}
+ 
+-	/*
+-	void post_attach (int pid) override
+-	{
+-		printf( "[GDB] %s (pid: %d)\n",__func__,pid );
+-	}
+-	
+-	void detach (inferior *inf, int from_tty) override
+-	{
+-		printf( "[GDB] %s ( inferior: %p, from_tty: %d )\n",__func__,inf,from_tty );
+-	}
+-	*/
++	void detach (inferior *inf, int from_tty) override;
+ 
+ 	void create_inferior (const char *, const std::string &,char **, int) override;
+ 
+@@ -201,32 +214,29 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 
+ 	void kill () override
+ 	{
+-		struct inferior *inf = current_inferior ();
+-
+ 		if (inferior_ptid == null_ptid)
+ 			return;
+ 
+-		gdb_assert (inf != NULL);
+-
+-		struct Task *task = (struct Task *)inf->pid;
++		struct Task *task = (struct Task *)inferior_ptid.pid ();
+ 
+ 		IExec->DebugPrintF( "[GDB] %s ( task: %p )\n",__func__,task );
+ 
+-		if( task )
++		if (amigaos_death_message)
++		{
++			end_process ();
++		}
++		else
+ 		{
+-			/* Clear the debug hook first */
+-			IDebug->AddDebugHook ( task, NULL );
+-
+-			/* Signal the process to break, then restart it so it can
+-			   process the signal and exit via its normal shutdown path.
+-			   This is safer than DeleteTask on a Process. */
+-			IExec->Signal ( task, SIGBREAKF_CTRL_C );
+-			IExec->RestartTask ( task, 0 );
++			/* We have only attached to it, so all we can do is ask */
++			remove_breakpoints_inf (current_inferior ());
++			IDebug->AddDebugHook (task,NULL);
++			IExec->Signal (task,SIGBREAKF_CTRL_C);
++			IExec->RestartTask (task,0);
+ 		}
+ 
+-		target_mourn_inferior(inferior_ptid);
++		target_mourn_inferior (inferior_ptid);
+ 	}
+-	
++
+ 	/*
+ 	std::string pid_to_str (ptid_t ptid) override
+ 	{
+@@ -391,6 +401,21 @@ ppc_amigaos_nat_target::ppc_amigaos_nat_target ()
+ 
+ ppc_amigaos_nat_target::~ppc_amigaos_nat_target ()
+ {
++	/* Tasks that a debugged task has created inherit the hook, and they can end after
++	   GDB.  So the hook stays, and from now on calls a function that does nothing.  */
++	if (amigaos_debug_hook && amigaos_debug_hook_used)
++	{
++		uint32 *nothing = (uint32 *)IExec->AllocVecTags (2 * sizeof (uint32),AVT_Type,MEMF_EXECUTABLE,TAG_DONE);
++		if (nothing)
++		{
++			nothing[0] = 0x38600000; /* li r3,0 */
++			nothing[1] = 0x4e800020; /* blr */
++			IExec->CacheClearE (nothing,2 * sizeof (uint32),CACRF_ClearD | CACRF_ClearI);
++			amigaos_debug_hook->h_Entry = (HOOKFUNC)nothing;
++		}
++		amigaos_debug_hook = NULL;
++	}
++
+ 	/* Free pending messages and port */
+ 	while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
+ 		free_message (message);
+@@ -508,11 +533,14 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 					{
+ 						IExec->DebugPrintF("[GDB] %s received task terminated\n",__func__);
+ 
+-						if( process == debuggerMessage->process) 
++						/* For our own processes the death message is what counts */
++						if( process == debuggerMessage->process && !amigaos_death_message )
+ 						{
+ 							ourstatus->set_exited (0);
+ 
+-							kill();
++							free_message (debuggerMessage);
++
++							return ptid;
+ 						}
+ 
+ 						break;
+@@ -524,11 +552,7 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 						if( debuggerMessage->process == process ) {
+ 							ourstatus->set_exited (debuggerMessage->ReturnCode);
+ 
+-							kill();
+-
+-							IDOS->UnLoadSeg( (BPTR)debuggerMessage->seglist );
+-
+-							free_message (debuggerMessage);
++							process_ended (debuggerMessage);
+ 
+ 							IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid );
+ 
+@@ -865,6 +889,210 @@ ppc_amigaos_nat_target::xfer_partial (enum target_object object,const char *anne
+ 	return TARGET_XFER_E_IO;
+ }
+ 
++/* Wait for the death message of the process that we have created, or, unless
++   DEATH, for it to stop.  Return NULL after TICKS (1/50 s), or, if that is 0,
++   when the user presses Ctrl-C.  */
++struct debugger_message *
++ppc_amigaos_nat_target::wait_for_process (bool death,int ticks)
++{
++	struct Process *process = amigaos_debug_hook_data.current_process;
++
++	for (int i = 0; ticks == 0 || i < ticks; i++)
++	{
++		while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
++		{
++			bool is_death = message->signal == -1 && message->flags == DM_FLAGS_TASK_FINAL;
++
++			if (message->process == process && (is_death || (!death && message->signal != -1)))
++				return message;
++
++			free_message (message);
++		}
++
++		if (ticks == 0)
++		{
++			if (i == PROCESS_TIMEOUT)
++				gdb_printf (_("Waiting for the program to end.  Ctrl-C ends it by force.\n"));
++
++			if (IExec->SetSignal (0,SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C)
++				return NULL;
++		}
++
++		IDOS->Delay (1);
++	}
++
++	return NULL;
++}
++
++/* The process that we have created ends.  It waits in amigaos_debug_kill ().  */
++void
++ppc_amigaos_nat_target::process_ended (struct debugger_message *message)
++{
++	/* The system can use the same code again when the program is started the next
++	   time, so don't leave breakpoints in there.  */
++	remove_breakpoints_inf (current_inferior ());
++
++	amigaos_death_message = NULL;
++
++	/* The hook is called once more when the task is removed.  GDB can be gone by then.  */
++	IDebug->AddDebugHook ((struct Task *)message->process,NULL);
++
++	/* DOS unloads the code, when the program's own child processes have ended too.
++	   They can still be running it.  */
++	IExec->Signal ((struct Task *)message->process,SIGBREAKF_CTRL_F);
++	free_message (message);
++}
++
++/* Put the program where main () returns to.  Return false if it isn't in there.  */
++static bool
++return_from_main ()
++{
++	try
++	{
++		registers_changed ();
++		reinit_frame_cache ();
++
++		struct bound_minimal_symbol sym = lookup_minimal_symbol (main_name (),NULL,NULL);
++		if (!sym.minsym)
++			return false;
++
++		frame_info_ptr frame = get_current_frame ();
++		while (frame && get_frame_func (frame) != sym.value_address ())
++			frame = get_prev_frame (frame);
++		if (!frame)
++			return false;
++
++		frame_pop (frame);
++
++		struct regcache *regcache = get_current_regcache ();
++		ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (regcache->arch ());
++		regcache_cooked_write_unsigned (regcache,tdep->ppc_gp0_regnum + 3,RETURN_FAIL);
++	}
++	catch (const gdb_exception &)
++	{
++		return false;
++	}
++
++	return true;
++}
++
++/* End the process that we have created.  It is suspended.  RemTask() isn't allowed
++   for processes, so it has to end by itself.  If it can, it returns from main (), as
++   the C library has to end the program's threads.  Otherwise it continues in
++   amigaos_debug_abort (), which returns to DOS.  */
++void
++ppc_amigaos_nat_target::end_process ()
++{
++	struct Task *task = (struct Task *)amigaos_debug_hook_data.current_process;
++	struct debugger_message *message = NULL;
++
++	inferior_abort = true;
++
++	/* An earlier Ctrl-C was not for us */
++	IExec->SetSignal (0,SIGBREAKF_CTRL_C);
++
++	if (inferior_entered)
++	{
++		struct ExceptionContext context;
++		uint32 stop = 0;
++
++		remove_breakpoints_inf (current_inferior ());
++
++		IDebug->ReadTaskContext (task,&context,RTCF_STATE | RTCF_SPECIAL | RTCF_GENERAL);
++
++		/* When it is in a system function, let it finish that first.  The system
++		   can still be using its stack, for instance for an I/O request.  */
++		if (!find_pc_section (context.ip))
++		{
++			if (find_pc_section (context.lr))
++				stop = context.lr;
++
++			uint32 *frame = (uint32 *)context.gpr[1];
++			while (!stop && (APTR)frame >= task->tc_SPLower && (APTR)(frame + 2) <= task->tc_SPUpper && frame[0] > (uint32)frame)
++			{
++				frame = (uint32 *)frame[0];
++				if ((APTR)(frame + 2) <= task->tc_SPUpper && find_pc_section (frame[1]))
++					stop = frame[1];
++			}
++		}
++
++		if (stop)
++		{
++			gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 }, old[4];
++
++			if (target_read_memory (stop,old,4) == 0 && target_write_memory (stop,trap,4) == 0)
++			{
++				IExec->Signal (task,SIGBREAKF_CTRL_C);
++				IExec->RestartTask (task,0);
++				message = wait_for_process (false,50);
++				if (!message)
++				{
++					/* It waits for something else */
++					IExec->Signal (task,task->tc_SigWait);
++					message = wait_for_process (false,0);
++				}
++				if (!message)
++					IExec->SuspendTask (task,0);
++				target_write_memory (stop,old,4);
++			}
++		}
++
++		if ((!message || message->signal != -1) && return_from_main ())
++		{
++			if (message)
++				free_message (message);
++			IExec->RestartTask (task,0);
++			message = wait_for_process (false,0);
++			if (!message)
++				IExec->SuspendTask (task,0);
++		}
++
++		if (!message || message->signal != -1)
++		{
++			if (message)
++				free_message (message);
++			message = NULL;
++
++			IDebug->ReadTaskContext (task,&context,RTCF_STATE);
++			context.ip = (uint32)amigaos_debug_abort;
++			IDebug->WriteTaskContext (task,&context,RTCF_STATE);
++		}
++	}
++
++	if (!message)
++	{
++		IExec->RestartTask (task,0);
++		IExec->Signal (task,SIGBREAKF_CTRL_C | task->tc_SigWait);
++		message = wait_for_process (true,PROCESS_TIMEOUT);
++	}
++
++	if (message)
++		process_ended (message);
++	else
++		warning (_("The program doesn't end.  GDB can't quit before it has."));
++}
++
++void
++ppc_amigaos_nat_target::detach (inferior *inf, int from_tty)
++{
++	struct Task *task = (struct Task *)inf->pid;
++
++	target_announce_detach (from_tty);
++
++	/* It ends without us now, but we have to wait for that when GDB quits */
++	if (amigaos_death_message)
++	{
++		amigaos_death_message->flags = 0;
++		amigaos_death_message = NULL;
++	}
++
++	IDebug->AddDebugHook (task,NULL);
++	IExec->RestartTask (task,0);
++
++	detach_inferior (inf);
++	maybe_unpush_target ();
++}
++
+ void
+ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ {
+@@ -900,11 +1128,14 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 
+ 	/* Install debug hook */
+ 	IDebug->AddDebugHook (task, amigaos_debug_hook);
++	amigaos_debug_hook_used = true;
+ 
+ 	/* Set up GDB inferior tracking */
+ 	inferior *inf = current_inferior ();
+ 	inferior_ptid = ptid_t ((int)task);
+ 	inferior_appeared (inf, (int)task);
++	/* So that "quit" doesn't kill it */
++	inf->attach_flag = true;
+ 
+ 	inf->unpush_target (this);
+ 	if (!inf->target_is_pushed (this))
+@@ -1018,6 +1249,10 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 	    exec_file = get_exec_file (1);
+ 	}
+ 
++	/* Messages of an earlier process */
++	while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
++		free_message (message);
++
+ 	struct debugger_message *dmsg = alloc_message( NULL );
+ 	if( dmsg == NULL )
+ 	{
+@@ -1035,6 +1270,17 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 		error ("'%s': not an executable file\n",exec_file );
+ 	}
+ 
++	struct PseudoSegList *native = NULL;
++	IDOS->GetSegListInfoTags ((BPTR)dmsg->seglist,GSLI_Native,&native,TAG_DONE);
++	if (!native)
++	{
++		IDOS->UnLoadSeg ((BPTR)dmsg->seglist);
++		free_message (dmsg);
++		error ("'%s': not a native executable file\n",exec_file );
++	}
++	inferior_entry = (int32 (*) (STRPTR,int32,struct ExecBase *))native->ps_Entry;
++	inferior_entered = inferior_abort = false;
++
+ 	BPTR exec_home = ZERO;
+ 	BPTR exec_lock = IDOS->Lock( exec_file,SHARED_LOCK );
+ 	if( exec_lock )
+@@ -1046,7 +1292,8 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 
+ 	dmsg->process = amigaos_debug_hook_data.current_process = IDOS->CreateNewProcTags(
+ 			NP_Seglist,										dmsg->seglist,
+-			NP_FreeSeglist,									FALSE,
++			NP_FreeSeglist,									TRUE,
++			NP_Start,										amigaos_debug_start,
+ 			NP_EntryCode,									amigaos_debug_suspend,
+ 			NP_EntryData,									amigaos_debug_hook,
+ 			NP_Child,										TRUE,
+@@ -1073,7 +1320,19 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 		error ("Can't create AmigaOS DOS process\n");
+ 	}
+ 
++	amigaos_death_message = dmsg;
++
++	/* It suspends itself.  Restarting it before that would do nothing, and it would
++	   stay suspended.  */
++	for (int i = 0; ((struct Task *)dmsg->process)->tc_State != TS_SUSPENDED; i++)
++	{
++		if (i == PROCESS_TIMEOUT)
++			error ("The new process doesn't start\n");
++		IDOS->Delay (1);
++	}
++
+ 	IDebug->AddDebugHook((struct Task *)amigaos_debug_hook_data.current_process,amigaos_debug_hook);
++	amigaos_debug_hook_used = true;
+ 
+ 	inferior_ptid = ptid_t ((int)amigaos_debug_hook_data.current_process);
+ 	inferior_appeared (inf,(int)amigaos_debug_hook_data.current_process);
+@@ -1101,13 +1360,65 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 
+ static ppc_amigaos_nat_target the_ppc_amigaos_nat_target;
+ 
++/* CheckForChildExit() and WaitForChildExit() are there since 54.107 */
++static bool
++dos_has_child_exit ()
++{
++	struct Library *dos = IDOS->Data.LibBase;
++
++	return dos->lib_Version > 54 || (dos->lib_Version == 54 && dos->lib_Revision >= 107);
++}
++
++/* AmigaOS keeps a process until all its child processes have ended.  Worker threads
++   wait for work for ever, so they have to be told to end.  This runs when GDB exits,
++   in whatever way, and before the C library is closed.  */
++static void
++amigaos_exit ()
++{
++	if (the_ppc_amigaos_nat_target.amigaos_death_message)
++		the_ppc_amigaos_nat_target.end_process ();
++
++	gdb::thread_pool::g_thread_pool->set_thread_count (0);
++
++	if (dos_has_child_exit ())
++	{
++		for (int i = 0; i < PROCESS_TIMEOUT && IDOS->CheckForChildExit (0); i++)
++			IDOS->Delay (1);
++
++		if (IDOS->CheckForChildExit (0))
++		{
++			gdb_printf (_("Waiting for the program, or a process that it has started, to end.\n"));
++			gdb_flush (gdb_stdout);
++			IDOS->WaitForChildExit (0);
++		}
++	}
++}
++
+ void _initialize_ppcamigaos_nat ();
+ void
+ _initialize_ppcamigaos_nat ()
+ {
++	atexit (amigaos_exit);
+ 	add_inf_child_target (&the_ppc_amigaos_nat_target);
+ }
+ 
++/* Runs the program in the new process.  */
++int32 amigaos_debug_start( STRPTR args,int32 length,struct ExecBase *execbase )
++{
++	if (inferior_abort || __builtin_setjmp (inferior_exit_buf))
++		return RETURN_FAIL;
++
++	inferior_entered = true;
++
++	return inferior_entry (args,length,execbase);
++}
++
++/* The process continues here when it has to end.  */
++void amigaos_debug_abort()
++{
++	__builtin_longjmp (inferior_exit_buf,1);
++}
++
+ VOID amigaos_debug_suspend( struct Hook *amigaos_debug_hook ) 
+ {
+ 	struct Task *current = IExec->FindTask (NULL);
+@@ -1119,6 +1430,16 @@ VOID amigaos_debug_suspend( struct Hook *amigaos_debug_hook )
+ 	IExec->DebugPrintF("[GDB] %s inferiorer %p started by gdb\n",__func__,current);
+ }
+ 
++/* Ask the child processes of process PARENT to end.  */
++static int32
++amigaos_break_child (struct Hook *hook,APTR parent,struct Process *process)
++{
++	if (IDOS->GetPID (process,GPID_PARENT) == (uint32)parent)
++		IExec->Signal ((struct Task *)process,SIGBREAKF_CTRL_C);
++
++	return 0;
++}
++
+ VOID amigaos_debug_kill( int32 return_code,struct debugger_message *dmsg ) 
+ {
+ 	struct Task *current = IExec->FindTask (NULL);
+@@ -1127,7 +1448,26 @@ VOID amigaos_debug_kill( int32 return_code,struct debugger_message *dmsg )
+ 
+ 	IExec->DebugPrintF("[GDB] %s inferiorer %p killed by kernel, sending death message: %p\n",__func__,current,dmsg);
+ 
++	bool detached = dmsg->flags != DM_FLAGS_TASK_FINAL;
++
++	IExec->SetSignal (0,SIGBREAKF_CTRL_F);
+ 	IExec->PutMsg( dmsg->msg.mn_ReplyPort,(struct Message *)dmsg );	
++
++	/* DOS unloads the code after this.  GDB first takes its breakpoints out.  */
++	if (!detached)
++		IExec->Wait (SIGBREAKF_CTRL_F);
++
++	/* The program's own child processes run its code, too */
++	if (inferior_abort)
++	{
++		struct Hook hook;
++
++		memset (&hook,0,sizeof (hook));
++		hook.h_Entry = (HOOKFUNC)amigaos_break_child;
++		IDOS->ProcessScan (&hook,(CONST_APTR)IDOS->GetPID (NULL,GPID_PROCESS),0);
++	}
++	if (dos_has_child_exit ())
++		IDOS->WaitForChildExit (0);
+ }
+ 
+ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct KernelDebugMessage *dbgmsg )
+-- 
+2.53.0
+

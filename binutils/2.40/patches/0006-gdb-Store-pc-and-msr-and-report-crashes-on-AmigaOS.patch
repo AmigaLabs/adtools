@@ -1,0 +1,66 @@
+From e40f2247494d3b5f5af5234129504b1bc7f01b2b Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:07:21 +0000
+Subject: [PATCH 6/8] gdb: Store pc and msr, and report crashes, on AmigaOS
+
+- store_registers() passed RTCF_SPECIAL for pc and msr.  In
+  WriteTaskContext() those two belong to RTCF_STATE, so changing them
+  ("jump", "print func ()", "set $pc = ...") had no effect.
+- The debug hook gets the processor's vector offset in Traptype (0x300,
+  0x700, ...), not the TRAPNUM_* numbers.  Every crash was reported as
+  SIGTRAP.  Handle the offsets as well.
+---
+ gdb/ppc-amigaos-nat.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 408d6d13..1b38b3ad 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -741,7 +741,7 @@ ppc_amigaos_nat_target::store_registers (struct regcache *regcache, int regno)
+ 	else if (regno == gdbarch_pc_regnum (gdbarch))
+ 	{
+ 		regcache->raw_collect (regno, (void *)&context.ip);
+-		write_flags = RTCF_SPECIAL;
++		write_flags = RTCF_STATE;
+ 	}
+ 	else if (regno >= tdep->ppc_gp0_regnum && regno < tdep->ppc_gp0_regnum + 32)
+ 	{
+@@ -757,7 +757,7 @@ ppc_amigaos_nat_target::store_registers (struct regcache *regcache, int regno)
+ 	else if (regno == tdep->ppc_ps_regnum)
+ 	{
+ 		regcache->raw_collect (regno, (void *)&context.msr);
+-		write_flags = RTCF_SPECIAL;
++		write_flags = RTCF_STATE;
+ 	}
+ 	else if (regno == tdep->ppc_cr_regnum)
+ 	{
+@@ -1245,6 +1245,25 @@ trap_to_signal(struct ExceptionContext *context, uint32 flags)
+ 
+ 	switch (context->Traptype)
+ 	{
++	/* The debug hook gets the vector offsets of the processor */
++	case 0x200: /* Machine check */
++	case 0x300: /* Data storage */
++		return GDB_SIGNAL_SEGV;
++	case 0x400: /* Instruction storage */
++		return GDB_SIGNAL_SEGV;
++	case 0x600: /* Alignment */
++		return GDB_SIGNAL_BUS;
++	case 0x700: /* Program: a bit in the MSR tells which kind */
++		if (context->msr & EXC_FPE)
++			return GDB_SIGNAL_FPE;
++		if (context->msr & (EXC_ILLEGAL | EXC_PRIV))
++			return GDB_SIGNAL_ILL;
++		return GDB_SIGNAL_TRAP;
++	case 0x800: /* FPU unavailable */
++	case 0x1600: /* AltiVec assist */
++		return GDB_SIGNAL_FPE;
++
++	/* And these are the numbers from exec/interrupts.h */
+ 	case TRAP_BUS_ERROR:
+ 		IExec->DebugPrintF( "[GDB] Return ( GDB_SIGNAL_SEGV ) - bus error/machine check\n" );
+ 		return GDB_SIGNAL_SEGV;
+-- 
+2.53.0
+

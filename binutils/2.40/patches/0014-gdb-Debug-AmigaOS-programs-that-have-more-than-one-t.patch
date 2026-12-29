@@ -1,0 +1,1596 @@
+From b9113e2aa371f4acc316a48a5c8e8614bed5fb1e Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:40:15 +0000
+Subject: [PATCH] gdb: Debug AmigaOS programs that have more than one task
+
+The native target knew one task, the program's process.  A program with a
+second task, a std::thread or a process it has started, could be run and
+stopped, but not ended: "kill" left the other task behind, and GDB then
+waited for ever when it quit.
+
+All tasks of the program are now threads of the inferior:
+
+- A task that the program starts is reported ("[New Task ...]"), listed by
+  "info threads" and can be selected, examined and stepped.
+- When one task stops, the others are held.  A task that is inside a
+  function of the system at that moment can own something that every task
+  needs, so it runs on until it is back in the program or waits; only then
+  it is held.
+- "kill" ends the other tasks first.  A task is made to return from its
+  outermost function of the program; that is only done from a frame with
+  unwind information.  A task that can't be made to end stays suspended,
+  and GDB says so.
+- When the program stops with a fault while it is being ended, GDB says so
+  and doesn't wait in silence.
+---
+ gdb/ppc-amigaos-nat.c | 1284 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 1144 insertions(+), 140 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 3f9a5608..b1630acf 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -32,6 +32,9 @@
+ #include "gdbsupport/gdb_wait.h"
+ #include "gdbsupport/thread-pool.h"
+ #include "breakpoint.h"
++#include "gdbthread.h"
++#include "frame-unwind.h"
++#include "dwarf2/frame.h"
+ 
+ #include <proto/dos.h>
+ #include <proto/exec.h>
+@@ -70,9 +73,21 @@ extern struct ElfIFace *IElf;
+ struct DebugIFace *IDebug = NULL;
+ struct MMUIFace *IMMU = NULL;
+ 
++/* How many other tasks of the program GDB can know */
++#define MAX_TASKS 128
++
+ struct amigaos_debug_hook_data
+ {
+     struct Process		*current_process;
++
++    /* The other tasks that have inherited the hook: the program's threads and
++       child processes.  Changed with the mutex held.  */
++    APTR				tasks_mutex;
++    struct Task			*tasks[MAX_TASKS];
++
++    /* The tasks that the hook has suspended, and whose stop GDB hasn't taken
++       yet.  Changed with atomic operations only: the hook can't wait there.  */
++    struct Task			*volatile trapped[MAX_TASKS];
+     struct Task			*debugger_task;
+     struct MsgPort		*debugger_port;
+ };
+@@ -105,7 +120,7 @@ static void *inferior_exit_buf[5];
+ static volatile bool inferior_entered;
+ static volatile bool inferior_abort;
+ 
+-#define MAX_DEBUG_MESSAGES 20
++#define MAX_DEBUG_MESSAGES 64
+ 
+ class ppc_amigaos_nat_target : public inf_child_target
+ {
+@@ -125,88 +140,343 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	/* Set while a process that we have created exists */
+ 	struct debugger_message *		amigaos_death_message = NULL;
+ 
++	/* Set while the process that we debug exists */
++	bool							main_alive = false;
++
++	/* The only task that GDB has resumed, or NULL when all are.  GDB steps one
++	   task over a breakpoint with the others held, and must not be told of
++	   their stops then.  */
++	struct Task *					resumed_only = NULL;
++
++	/* Stops that have to wait for that: the tasks, with their signals */
++	struct Task *					held_tasks[MAX_TASKS];
++	int								held_signals[MAX_TASKS];
++	int								held_count = 0;
++
++	/* Which messages of the pool are in use */
++	volatile int32					amigaos_debug_messages_used[MAX_DEBUG_MESSAGES];
++
++	struct Task *main_task () { return (struct Task *)amigaos_debug_hook_data.current_process; }
++	bool task_listed (struct Task *task);
++	bool task_trapped (struct Task *task);
++	bool task_waits (struct Task *task);
++	void task_taken (struct Task *task);
++	void stop_all_but (struct Task *task);
++	void restart_all ();
++	void release_tasks (bool end);
++	struct debugger_message *wait_for_task (struct Task *task,int ticks);
++	bool end_task (struct Task *task);
++	bool pop_task (struct Task *task);
++	bool run_task_to (struct Task *task,uint32 addr1,uint32 addr2);
++
++	/* Threads of the program that couldn't be made to end: they stay suspended */
++	struct Task *					stuck_tasks[MAX_TASKS];
++	int								stuck_count = 0;
++	void end_tasks ();
++	void sync_threads ();
++
+ 	struct debugger_message *wait_for_process (bool death,int ticks);
++
++	/* Where a task stands in the kernel while it waits: 0 until it is known */
++	CORE_ADDR						wait_pc = 0;
++	CORE_ADDR						wait_seen = 0;
++
++	/* The signal of a stop of the program while GDB made it end, or 0 */
++	int								end_fault = 0;
+ 	void process_ended (struct debugger_message *message);
+ 	void end_process ();
+ 
+ 	/**
+ 	 * Get an empty message and initialize it.
+ 	 *
+-	 * No locking required: the debug callback (alloc) runs in the
+-	 * debuggee's task context and suspends it immediately after
+-	 * PutMsg, while free_message runs in the debugger's wait() after
+-	 * the debuggee is already suspended.  The pool is therefore
+-	 * accessed sequentially by design.  If multi-debuggee support
+-	 * is added in the future, a Mutex would be appropriate here
+-	 * (not Forbid/Permit which locks the entire OS).
++	 * The debug callback runs in the context of any task of the program,
++	 * also while it handles an exception, so nothing here may wait.
+ 	 */
+ 	struct debugger_message *
+ 	alloc_message ( struct Process *process )
+ 	{
+-		struct debugger_message *message = (struct debugger_message *)IExec->RemHead(amigaos_debug_messages_list);
++		struct debugger_message *pool = (struct debugger_message *)amigaos_debug_messages_storage;
+ 
+-		if (!message)
++		for (int i = 0; i < MAX_DEBUG_MESSAGES; i++)
+ 		{
+-			IExec->DebugPrintF("[GDB] WARNING: message pool exhausted! Dropping debug event for task %p\n", process);
+-			return NULL;
+-		}
++			if (__sync_bool_compare_and_swap (&amigaos_debug_messages_used[i],0,1))
++			{
++				struct debugger_message *message = &pool[i];
++
++				message->msg.mn_Node.ln_Type = NT_MESSAGE;
++				message->msg.mn_Node.ln_Name = NULL;
++				message->msg.mn_ReplyPort = NULL;
++				message->msg.mn_Length = sizeof(struct debugger_message);
++				message->process = process;
+ 
+-		message->msg.mn_Node.ln_Type = NT_MESSAGE;
+-		message->msg.mn_Node.ln_Name = NULL;
+-		message->msg.mn_ReplyPort = NULL;
+-		message->msg.mn_Length = sizeof(struct debugger_message);
+-		message->process = process;
++				return message;
++			}
++		}
+ 
+-		return message;
++		IExec->DebugPrintF("[GDB] WARNING: message pool exhausted! Dropping debug event for task %p\n", process);
++		return NULL;
+ 	}
+ 
+ 	/**
+-	 * Return a message to the pool.  See alloc_message comment for
+-	 * why no locking is needed.
++	 * Return a message to the pool.
+ 	 */
+ 	void
+ 	free_message( struct debugger_message *message )
+ 	{
+ 		if (message)
+ 		{
+-			IExec->AddTail(amigaos_debug_messages_list, (struct Node *)message);
++			struct debugger_message *pool = (struct debugger_message *)amigaos_debug_messages_storage;
++
++			__sync_lock_release (&amigaos_debug_messages_used[message - pool]);
+ 		}
+ 	}
+-	
++
+ 	ppc_amigaos_nat_target ();
+ 	~ppc_amigaos_nat_target () override;
+ 	
+ 	ptid_t wait (ptid_t, struct target_waitstatus *, target_wait_flags) override;
+ 
++	void fetch_registers (struct regcache *, int) override;
++	void store_registers (struct regcache *, int) override;
++
++    enum target_xfer_status xfer_partial (enum target_object object,const char *annex,gdb_byte *readbuf,const gdb_byte *writebuf,ULONGEST offset, ULONGEST len,ULONGEST *xfered_len) override;
++
++	void attach (const char *, int) override;
++
++	bool attach_no_wait () override
++	{
++		return true;
++	}
++
++	void detach (inferior *inf, int from_tty) override;
++
++	void create_inferior (const char *, const std::string &,char **, int) override;
++
++	/* Stepping one task while the others stand still is possible */
++	thread_control_capabilities get_thread_control_capabilities () override
++	{
++		return tc_schedlock;
++	}
++
+ 	/* AmigaOS shares the code of the system between all tasks.  A breakpoint in
+ 	   there stops every task that comes along, the file system and GDB included,
+ 	   and the machine with them.  So breakpoints go into the program only.  */
+ 	int insert_breakpoint (struct gdbarch *gdbarch,struct bp_target_info *bp_tgt) override
+ 	{
+-		if (!find_pc_section (bp_tgt->reqstd_address))
++		CORE_ADDR addr = bp_tgt->reqstd_address;
++
++		if (find_pc_section (addr))
++			return inf_child_target::insert_breakpoint (gdbarch,bp_tgt);
++
++		/* GDB asks for this when a task that it steps has been held somewhere
++		   else than expected: a breakpoint at the place where the task is, to
++		   hear of it again.  Nothing is written there.  The task gets a trap
++		   where it comes back into the program, and that stop is reported: GDB
++		   takes it as the end of a step.  */
++		struct Task *task = inferior_ptid != null_ptid ? (struct Task *)inferior_ptid.lwp () : NULL;
++
++		if (phantom_count < MAX_PHANTOMS && task && (task == main_task () || task_listed (task))
++			&& !task_trapped (task) && task_pc (task) == addr && task_home (task))
+ 		{
+-			IExec->DebugPrintF("[GDB] breakpoint at %p is outside the program: refused\n",(APTR)bp_tgt->reqstd_address);
+-			return EIO;
++			IExec->DebugPrintF("[GDB] breakpoint at %p is outside the program: not written, task %p stops where it comes back\n",(APTR)addr,task);
++			phantom_tasks[phantom_count] = task;
++			phantoms[phantom_count++] = addr;
++			return 0;
+ 		}
+ 
+-		return inf_child_target::insert_breakpoint (gdbarch,bp_tgt);
++		IExec->DebugPrintF("[GDB] breakpoint at %p is outside the program: refused\n",(APTR)addr);
++		return EIO;
+ 	}
+ 
+-	void fetch_registers (struct regcache *, int) override;	
+-	void store_registers (struct regcache *, int) override;
++	int remove_breakpoint (struct gdbarch *gdbarch,struct bp_target_info *bp_tgt,enum remove_bp_reason reason) override
++	{
++		CORE_ADDR addr = bp_tgt->reqstd_address;
+ 
+-    enum target_xfer_status xfer_partial (enum target_object object,const char *annex,gdb_byte *readbuf,const gdb_byte *writebuf,ULONGEST offset, ULONGEST len,ULONGEST *xfered_len) override;
++		for (int i = 0; i < phantom_count; i++)
++			if (phantoms[i] == addr)
++			{
++				phantoms[i] = phantoms[--phantom_count];
++				phantom_tasks[i] = phantom_tasks[phantom_count];
++				return 0;
++			}
+ 
+-	void attach (const char *, int) override;
++		return inf_child_target::remove_breakpoint (gdbarch,bp_tgt,reason);
++	}
+ 
+-	bool attach_no_wait () override
++	enum { MAX_PHANTOMS = 16, PHANTOM_STOP = -1, MAX_HOMES = 16 };
++	CORE_ADDR phantoms[MAX_PHANTOMS];
++	struct Task *phantom_tasks[MAX_PHANTOMS];
++	int phantom_count = 0;
++
++	/* A trap of our own, where a task that is inside the system comes back
++	   into the program.  They exist only while GDB waits or stops the tasks:
++	   GDB never sees one in memory.  */
++	struct home
++	{
++		CORE_ADDR addr;
++		struct Task *owner;
++		gdb_byte old[4];
++		bool written;		/* false: GDB has a breakpoint there itself */
++	};
++	struct home homes[MAX_HOMES];
++	int home_count = 0;
++
++	/* Tasks that have come to the trap of another one.  They stay as they are
++	   until the trap is gone.  */
++	struct Task *strays[MAX_TASKS];
++	int stray_count = 0;
++
++	/* Where does TASK come back into the program?  0: it is in the program, or
++	   doesn't run its code at all.  */
++	CORE_ADDR task_home (struct Task *task)
++	{
++		struct ExceptionContext context;
++
++		IDebug->ReadTaskContext (task,&context,RTCF_STATE | RTCF_SPECIAL | RTCF_GENERAL);
++
++		if (find_pc_section (context.ip))
++			return 0;
++		if (find_pc_section (context.lr & ~3))
++			return context.lr & ~3;
++
++		uint32 *frame = (uint32 *)context.gpr[1];
++		while ((APTR)frame >= task->tc_SPLower && (APTR)(frame + 2) <= task->tc_SPUpper && frame[0] > (uint32)frame)
++		{
++			frame = (uint32 *)frame[0];
++			if ((APTR)(frame + 2) <= task->tc_SPUpper && find_pc_section (frame[1] & ~3))
++				return frame[1] & ~3;
++		}
++
++		return 0;
++	}
++
++	int home_at (CORE_ADDR addr)
+ 	{
++		for (int i = 0; i < home_count; i++)
++			if (homes[i].addr == addr)
++				return i;
++		return -1;
++	}
++
++	/* Put the trap for TASK.  */
++	bool set_home (struct Task *task)
++	{
++		CORE_ADDR addr = task_home (task);
++		gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++		ULONGEST len = 0;
++
++		if (!addr || home_count >= MAX_HOMES || home_at (addr) >= 0)
++			return false;
++
++		struct home *h = &homes[home_count];
++
++		/* What is really there: target_read_memory () hides GDB's breakpoints */
++		if (xfer_partial (TARGET_OBJECT_MEMORY,NULL,h->old,NULL,addr,4,&len) != TARGET_XFER_OK || len != 4)
++			return false;
++
++		uint32 insn = (h->old[0] << 24) | (h->old[1] << 16) | (h->old[2] << 8) | h->old[3];
++
++		h->written = !((insn & 0xfc0007fe) == 0x7c000008 || (insn & 0xfc000000) == 0x0c000000);
++		if (h->written && (xfer_partial (TARGET_OBJECT_MEMORY,NULL,NULL,trap,addr,4,&len) != TARGET_XFER_OK || len != 4))
++			return false;
++
++		h->addr = addr;
++		h->owner = task;
++		home_count++;
++
+ 		return true;
+ 	}
+ 
+-	void detach (inferior *inf, int from_tty) override;
++	void clear_home (int i)
++	{
++		ULONGEST len = 0;
+ 
+-	void create_inferior (const char *, const std::string &,char **, int) override;
++		if (homes[i].written)
++			xfer_partial (TARGET_OBJECT_MEMORY,NULL,NULL,homes[i].old,homes[i].addr,4,&len);
++		homes[i] = homes[--home_count];
++
++		/* The others that came there go on with the next resume: the
++		   instruction is back */
++		if (!home_count)
++		{
++			for (int k = 0; k < stray_count; k++)
++				task_taken (strays[k]);
++			stray_count = 0;
++		}
++	}
++
++	void clear_homes ()
++	{
++		while (home_count)
++			clear_home (0);
++	}
++
++	void park (struct Task *task);
++
++	CORE_ADDR task_pc (struct Task *task)
++	{
++		struct ExceptionContext context;
++
++		IDebug->ReadTaskContext (task,&context,RTCF_STATE);
++		return (CORE_ADDR)context.ip;
++	}
++
++	bool is_phantom (CORE_ADDR addr)
++	{
++		for (int i = 0; i < phantom_count; i++)
++			if (phantoms[i] == addr)
++				return true;
++		return false;
++	}
++
++	bool is_held (struct Task *task)
++	{
++		for (int i = 0; i < held_count; i++)
++			if (held_tasks[i] == task)
++				return true;
++		return false;
++	}
++
++	/* Does a task of the program, all of them are suspended, stand at ADDR?  */
++	bool task_stands_at (CORE_ADDR addr)
++	{
++		struct Task *main = main_task ();
++		bool found = main_alive && !task_trapped (main) && task_pc (main) == addr;
++
++		IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++		for (int i = 0; i < MAX_TASKS && !found; i++)
++		{
++			struct Task *other = amigaos_debug_hook_data.tasks[i];
++
++			found = other && !task_trapped (other) && task_pc (other) == addr;
++		}
++		IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++		return found;
++	}
++
++	/* Restart TASK.  When it stands where GDB wants a breakpoint that isn't
++	   written, it gets its trap where it comes back into the program.  */
++	void restart_task (struct Task *task)
++	{
++		if (is_held (task))
++			return;
++
++		for (int i = 0; i < phantom_count; i++)
++			if (phantom_tasks[i] == task)
++			{
++				phantom_tasks[i] = NULL;
++				if (task_pc (task) == phantoms[i])
++					set_home (task);
++			}
++
++		IExec->RestartTask (task,0);
++	}
++
++	bool thread_alive (ptid_t ptid) override;
++	void update_thread_list () override;
++	std::string pid_to_str (ptid_t ptid) override;
++	const char *thread_name (thread_info *thr) override;
+ 
+ 	/*
+ 	void mourn_inferior() override
+@@ -217,14 +487,7 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	
+ 	/* Not needed: prepare_to_store() and async_wait_fd() use defaults */
+ 	
+-	void resume (ptid_t ptid,int step,enum gdb_signal signal) override
+-	{
+-		struct Task *task = (struct Task *)(ptid == minus_one_ptid ? inferior_ptid.pid () : ptid.pid ());
+-		
+-		IExec->DebugPrintF("[GDB] %s ( step: %d, gdb_signal: %d, Task: %p  )\n",__func__,step,signal,task);
+-
+-		IExec->RestartTask (task,0);
+-	}
++	void resume (ptid_t ptid,int step,enum gdb_signal signal) override;
+ 
+ 	void kill () override
+ 	{
+@@ -243,6 +506,8 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 		{
+ 			/* We have only attached to it, so all we can do is ask */
+ 			remove_breakpoints_inf (current_inferior ());
++			release_tasks (true);
++			main_alive = false;
+ 			IDebug->AddDebugHook (task,NULL);
+ 			IExec->Signal (task,SIGBREAKF_CTRL_C);
+ 			IExec->RestartTask (task,0);
+@@ -346,6 +611,12 @@ ppc_amigaos_nat_target::ppc_amigaos_nat_target ()
+ 	}
+ 
+ 	amigaos_debug_hook_data.current_process	= 0;
++	memset (amigaos_debug_hook_data.tasks,0,sizeof (amigaos_debug_hook_data.tasks));
++	memset ((void *)amigaos_debug_hook_data.trapped,0,sizeof (amigaos_debug_hook_data.trapped));
++	memset ((void *)amigaos_debug_messages_used,0,sizeof (amigaos_debug_messages_used));
++	amigaos_debug_hook_data.tasks_mutex = IExec->AllocSysObjectTags (ASOT_MUTEX,ASOMUTEX_Recursive,TRUE,TAG_DONE);
++	if (!amigaos_debug_hook_data.tasks_mutex)
++		error ("Can't allocate a mutex\n");
+ 	amigaos_debug_hook_data.debugger_task	= IExec->FindTask ( NULL );
+ 
+ 	amigaos_debug_hook = (struct Hook *)IExec->AllocSysObjectTags ( ASOT_HOOK, 
+@@ -405,12 +676,6 @@ ppc_amigaos_nat_target::ppc_amigaos_nat_target ()
+ 		error ("Can't allocate list for debug message\n");
+ 	}
+ 
+-	struct debugger_message *msg = (struct debugger_message *)amigaos_debug_messages_storage;
+-	for (int i = 0; i < MAX_DEBUG_MESSAGES; i++)
+-	{
+-		IExec->AddHead( amigaos_debug_messages_list, (struct Node *)msg);
+-		msg++;
+-	}
+ }
+ 
+ ppc_amigaos_nat_target::~ppc_amigaos_nat_target ()
+@@ -481,68 +746,426 @@ ppc_amigaos_nat_target::~ppc_amigaos_nat_target ()
+ 	IDebug = NULL;
+ }
+ 
++/* The task of a thread.  The main task has its own address as lwp, too.  */
++static struct Task *
++ptid_task (ptid_t ptid)
++{
++	return (struct Task *)(ptid.lwp () ? ptid.lwp () : ptid.pid ());
++}
++
++bool
++ppc_amigaos_nat_target::task_listed (struct Task *task)
++{
++	bool found = false;
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < MAX_TASKS && !found; i++)
++		found = amigaos_debug_hook_data.tasks[i] == task;
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	return found;
++}
++
++/* Has the hook suspended TASK for a stop that GDB hasn't taken yet?  */
++bool
++ppc_amigaos_nat_target::task_trapped (struct Task *task)
++{
++	for (int i = 0; i < MAX_TASKS; i++)
++		if (amigaos_debug_hook_data.trapped[i] == task)
++			return true;
++
++	return false;
++}
++
++/* GDB has taken the stop of TASK.  */
++void
++ppc_amigaos_nat_target::task_taken (struct Task *task)
++{
++	for (int i = 0; i < MAX_TASKS; i++)
++		if (__sync_bool_compare_and_swap (&amigaos_debug_hook_data.trapped[i],task,NULL))
++			return;
++}
++
++/* Whether TASK, which is suspended, stands in a wait that isn't over.  With
++   the signal it waited for already there it is as good as running: it can
++   have been given a semaphore, for instance.  */
++bool
++ppc_amigaos_nat_target::task_waits (struct Task *task)
++{
++	if (!wait_pc || task_pc (task) != wait_pc)
++		return false;
++
++	return !(task->tc_SigRecvd & task->tc_SigWait);
++}
++
++/* One task has stopped: hold all the others, as GDB expects.  A task that the
++   hook has suspended is left alone, its stop is reported later.  */
++void
++ppc_amigaos_nat_target::stop_all_but (struct Task *task)
++{
++	struct Task *main = main_task ();
++	struct Task *running[MAX_TASKS + 1];
++	int count = 0;
++
++	/* Traps of our own for a step are void: something else has happened */
++	clear_homes ();
++
++	/* Whether a task waits can't be read before it is suspended: it can wake up
++	   in between.  But every waiting task stands at the same place in the
++	   kernel, which park () finds out.  Only the others go through park ().  */
++	if (main_alive && main != task && !task_trapped (main) && main->tc_State != TS_SUSPENDED)
++	{
++		IExec->SuspendTask (main,0);
++		if (!task_waits (main))
++			running[count++] = main;
++	}
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		struct Task *other = amigaos_debug_hook_data.tasks[i];
++
++		if (other && other != task && !task_trapped (other) && other->tc_State != TS_SUSPENDED)
++		{
++			IExec->SuspendTask (other,0);
++			if (!task_waits (other))
++				running[count++] = other;
++		}
++	}
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	/* Not under the mutex: the hook needs it */
++	for (int i = 0; i < count; i++)
++		park (running[i]);
++}
++
++/* TASK was running when it was suspended.  Inside a function of the system it
++   can own something that everybody needs, memory lists or a file system's
++   lock, and then GDB and the rest of the machine wait for it for ever.  So it
++   runs on until it is back in the program, or waits for something.  */
++void
++ppc_amigaos_nat_target::park (struct Task *task)
++{
++	if (!task_home (task) || !set_home (task))
++		return;
++
++	CORE_ADDR addr = homes[home_count - 1].addr;
++	bool arrived = false;
++
++	IExec->DebugPrintF("[GDB] task %p is inside the system: it runs on to %p\n",task,(APTR)addr);
++	IExec->RestartTask (task,0);
++
++	for (int i = 0; i < 100 && !arrived; i++)
++	{
++		while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
++		{
++			struct Task *from = (struct Task *)message->process;
++
++			if (message->signal == (uint32)-1)
++			{
++				/* An end: wait () has to see it */
++				IExec->PutMsg (amigaos_debug_hook_data.debugger_port,(struct Message *)message);
++				IExec->SuspendTask (task,0);
++				goto out;
++			}
++
++			enum gdb_signal sig = (enum gdb_signal)message->signal;
++
++			free_message (message);
++
++			if (from == task && sig == GDB_SIGNAL_TRAP && task_pc (task) == addr)
++			{
++				/* It stays suspended there, and goes on with the next resume */
++				task_taken (task);
++				arrived = true;
++			}
++			else if (held_count < MAX_TASKS)
++			{
++				/* A stop of its own, or of another task: for later */
++				held_tasks[held_count] = from;
++				held_signals[held_count] = (int)sig;
++				held_count++;
++				if (from == task)
++					goto out;
++			}
++		}
++
++		if (arrived)
++			break;
++
++		/* It waits for something: that is as good a place as any */
++		if (task->tc_State == TS_WAIT)
++		{
++			IExec->SuspendTask (task,0);
++
++			/* Woken up in between: on with it */
++			if (task->tc_SigRecvd & task->tc_SigWait)
++			{
++				IExec->RestartTask (task,0);
++				IDOS->Delay (1);
++				continue;
++			}
++
++			/* Twice at the same place outside the program: that is where
++			   waiting tasks stand.  */
++			CORE_ADDR pc = task_pc (task);
++			if (!find_pc_section (pc))
++			{
++				if (pc == wait_seen)
++					wait_pc = pc;
++				wait_seen = pc;
++			}
++			break;
++		}
++
++		IDOS->Delay (1);
++	}
++
++	if (!arrived && task->tc_State != TS_SUSPENDED && !task_trapped (task))
++		IExec->SuspendTask (task,0);
++
++out:
++	int h = home_at (addr);
++	if (h >= 0)
++		clear_home (h);
++}
++
++/* Let all tasks run again, except those with a stop that GDB hasn't taken.  */
++void
++ppc_amigaos_nat_target::restart_all ()
++{
++	struct Task *main = main_task ();
++
++	if (main_alive && !task_trapped (main))
++		restart_task (main);
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		struct Task *other = amigaos_debug_hook_data.tasks[i];
++
++		if (other && !task_trapped (other))
++			restart_task (other);
++	}
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++}
++
++/* GDB lets go of the other tasks: they lose the hook and run on.  With END they
++   are asked to end.  The breakpoints have to be out before this.  */
++void
++ppc_amigaos_nat_target::release_tasks (bool end)
++{
++	clear_homes ();
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		struct Task *other = amigaos_debug_hook_data.tasks[i];
++
++		if (other)
++		{
++			bool stuck = false;
++
++			for (int j = 0; j < stuck_count; j++)
++				if (stuck_tasks[j] == other)
++					stuck = true;
++
++			IDebug->AddDebugHook (other,NULL);
++			amigaos_debug_hook_data.tasks[i] = NULL;
++			if (stuck)
++				continue;
++			if (end)
++				IExec->Signal (other,SIGBREAKF_CTRL_C);
++			IExec->RestartTask (other,0);
++		}
++	}
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	struct Task *main = main_task ();
++	for (int i = 0; i < MAX_TASKS; i++)
++		if (amigaos_debug_hook_data.trapped[i] != main)
++			amigaos_debug_hook_data.trapped[i] = NULL;
++	held_count = 0;
++	phantom_count = 0;
++	stray_count = 0;
++	stuck_count = 0;
++	resumed_only = NULL;
++}
++
++/* Make GDB's list of threads the same as the list of tasks.  */
++void
++ppc_amigaos_nat_target::sync_threads ()
++{
++	struct Task *main = main_task ();
++	struct Task *tasks[MAX_TASKS];
++	inferior *inf = find_inferior_pid (this,(int)main);
++
++	if (!inf)
++		return;
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	memcpy (tasks,amigaos_debug_hook_data.tasks,sizeof (tasks));
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	for (thread_info *tp : inf->threads_safe ())
++	{
++		struct Task *task = ptid_task (tp->ptid);
++		bool found = task == main;
++
++		for (int i = 0; i < MAX_TASKS && !found; i++)
++			found = tasks[i] == task;
++		if (!found)
++			delete_thread (tp);
++	}
++
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		if (tasks[i])
++		{
++			ptid_t ptid = ptid_t ((int)main,(long)tasks[i]);
++
++			if (!find_thread_ptid (this,ptid))
++				add_thread (this,ptid);
++		}
++	}
++}
++
++bool
++ppc_amigaos_nat_target::thread_alive (ptid_t ptid)
++{
++	struct Task *task = ptid_task (ptid);
++
++	return task == main_task () ? main_alive : task_listed (task);
++}
++
++void
++ppc_amigaos_nat_target::update_thread_list ()
++{
++	sync_threads ();
++}
++
++std::string
++ppc_amigaos_nat_target::pid_to_str (ptid_t ptid)
++{
++	if (ptid.lwp ())
++		return string_printf ("Task 0x%08lx",(unsigned long)ptid.lwp ());
++
++	return normal_pid_to_str (ptid);
++}
++
++const char *
++ppc_amigaos_nat_target::thread_name (thread_info *thr)
++{
++	static char name[64];
++	struct Task *task = ptid_task (thr->ptid);
++
++	name[0] = 0;
++
++	/* The task can end at any time while the others run */
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	if ((task == main_task () ? main_alive : task_listed (task)) && task->tc_Node.ln_Name)
++	{
++		strncpy (name,task->tc_Node.ln_Name,sizeof (name) - 1);
++		name[sizeof (name) - 1] = 0;
++	}
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	return name[0] ? name : NULL;
++}
++
++void
++ppc_amigaos_nat_target::resume (ptid_t ptid,int step,enum gdb_signal signal)
++{
++	IExec->DebugPrintF("[GDB] %s ( step: %d, gdb_signal: %d, pid: %p, lwp: %p )\n",__func__,step,signal,(APTR)ptid.pid (),(APTR)ptid.lwp ());
++
++	if (ptid == minus_one_ptid || ptid.is_pid ())
++	{
++		resumed_only = NULL;
++		restart_all ();
++	}
++	else
++	{
++		resumed_only = ptid_task (ptid);
++		restart_task (resumed_only);
++	}
++}
++
++/* Is TASK at a trap instruction?  A breakpoint can be gone by the time GDB
++   takes the stop that it has caused.  */
++static bool
++task_at_trap (ppc_amigaos_nat_target *target,struct Task *task)
++{
++	struct ExceptionContext context;
++	gdb_byte buf[4];
++	ULONGEST len = 0;
++
++	IDebug->ReadTaskContext (task,&context,RTCF_STATE);
++
++	/* What is really there: target_read_memory () hides GDB's breakpoints */
++	if (target->xfer_partial (TARGET_OBJECT_MEMORY,NULL,buf,NULL,context.ip,4,&len) != TARGET_XFER_OK || len != 4)
++		return true;
++
++	uint32 insn = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
++
++	/* tw and twi */
++	return (insn & 0xfc0007fe) == 0x7c000008 || (insn & 0xfc000000) == 0x0c000000;
++}
++
+ ptid_t
+ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,target_wait_flags options)
+ {
+-	struct Process *process = (ptid == minus_one_ptid ? amigaos_debug_hook_data.current_process : (struct Process *)ptid.pid());
+-
+-	if( ptid == minus_one_ptid )
+-		ptid = ptid_t ((int)amigaos_debug_hook_data.current_process);
++	struct Process *process = amigaos_debug_hook_data.current_process;
++	ptid_t main_ptid = ptid_t ((int)process,(long)process);
+ 
+ 	while( 1 )
+ 	{
+-		IExec->DebugPrintF("[GDB] %s Entering wait loop\n",__func__);
+-
+-		uint32 signal = IExec->Wait (SIGBREAKF_CTRL_D|SIGBREAKF_CTRL_C|1<<amigaos_debug_hook_data.debugger_port->mp_SigBit);
+-
+-		if( ( signal & SIGBREAKF_CTRL_D ) == SIGBREAKF_CTRL_D )
++		/* A stop that had to wait until its task was resumed again.  The task is
++		   still suspended, restart_all () has left it alone.  */
++		for (int i = 0; i < held_count; i++)
+ 		{
+-			IExec->DebugPrintF("[GDB] %s received SIGBREAKF_CTRL_D\n",__func__);
++			struct Task *task = held_tasks[i];
+ 
+-			ourstatus->set_exited (0);
++			if (resumed_only && resumed_only != task)
++				continue;
+ 
+-			IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid );
++			bool phantom = false;
++			enum gdb_signal sig = (enum gdb_signal)held_signals[i];
+ 
+-			return ptid;
+-		}
++			held_count--;
++			held_tasks[i] = held_tasks[held_count];
++			held_signals[i] = held_signals[held_count];
++			i--;
++			if (!phantom)
++				task_taken (task);
+ 
+-		if( ( signal & SIGBREAKF_CTRL_C ) == SIGBREAKF_CTRL_C )
+-		{
+-			IExec->DebugPrintF("[GDB] %s received SIGBREAKF_CTRL_C\n",__func__);
++			if (!phantom && sig == GDB_SIGNAL_TRAP && !task_at_trap (this,task))
++			{
++				IExec->RestartTask (task,0);
++				continue;
++			}
+ 
+-			IExec->SuspendTask ((struct Task *)process,0);
++			stop_all_but (task);
++			sync_threads ();
+ 
+-			ourstatus->set_stopped (GDB_SIGNAL_TRAP);
++			ptid_t stop_ptid = ptid_t ((int)process,(long)task);
++			if (!find_thread_ptid (this,stop_ptid))
++				add_thread (this,stop_ptid);
+ 
+-			IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid );
++			ourstatus->set_stopped (sig);
+ 
+-			return ptid;
++			return stop_ptid;
+ 		}
+ 
+-		while (struct Message *message = IExec->GetMsg (amigaos_debug_hook_data.debugger_port) ) 		
++		while (struct Message *message = IExec->GetMsg (amigaos_debug_hook_data.debugger_port) )
+ 		{
+-			IExec->DebugPrintF("[GDB] %s received message: %p\n",__func__,message );
+-
+ 			struct debugger_message *debuggerMessage = (struct debugger_message *)message;
+ 
+-			IExec->DebugPrintF("[GDB] %s received debug message for task: %p\n",__func__,debuggerMessage->process );
++			IExec->DebugPrintF("[GDB] %s received debug message %p for task: %p\n",__func__,message,debuggerMessage->process );
+ 
+ 			if( debuggerMessage->signal == -1 )
+ 			{
+ 				switch( debuggerMessage->flags )
+ 				{
+-					case DM_FLAGS_TASK_OPENLIB:
+-					{
+-						IExec->DebugPrintF("[GDB] %s received task open library\n",__func__);
+-
+-						break;
+-					}
+-					case DM_FLAGS_TASK_CLOSELIB:
+-					{
+-						IExec->DebugPrintF("[GDB] %s received task close library\n",__func__);
+-
+-						break;
+-					}
+ 					case DM_FLAGS_TASK_TERMINATED:
+ 					{
+ 						IExec->DebugPrintF("[GDB] %s received task terminated\n",__func__);
+@@ -553,8 +1176,9 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 							ourstatus->set_exited (0);
+ 
+ 							free_message (debuggerMessage);
++							main_alive = false;
+ 
+-							return ptid;
++							return main_ptid;
+ 						}
+ 
+ 						break;
+@@ -568,83 +1192,111 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 
+ 							process_ended (debuggerMessage);
+ 
+-							IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid );
+-
+-							return ptid;
+-						}
+-						else
+-						{
+-							IExec->DebugPrintF("[GDB] Process %p already killed\n",__func__,__LINE__,debuggerMessage->process );
++							return main_ptid;
+ 						}
+ 
+ 						break;
+ 					}
+ 					default:
+-					{
+-						IExec->DebugPrintF("[GDB] %s received unknown flags for signal -1 from callback %ld\n",__func__,debuggerMessage->flags);
+-	
+ 						break;
+-					}
+ 				}
+ 
+ 				free_message (debuggerMessage);
+ 			}
+ 			else
+ 			{
+-				IExec->DebugPrintF("[GDB] %s Inferior (%p) signaled : '%s'\n",__func__,process,gdb_signal_to_name ((enum gdb_signal)debuggerMessage->signal));
++				struct Task *task = (struct Task *)debuggerMessage->process;
++				enum gdb_signal sig = (enum gdb_signal)debuggerMessage->signal;
++
++				free_message (debuggerMessage);
++
++				/* The trap where a task that GDB steps comes back into the program */
++				bool home = false;
++				int h = sig == GDB_SIGNAL_TRAP ? home_at (task_pc (task)) : -1;
++
++				if (h >= 0 && homes[h].owner != task && homes[h].written)
++				{
++					if (stray_count < MAX_TASKS)
++						strays[stray_count++] = task;
++					continue;
++				}
++				if (h >= 0 && homes[h].owner == task)
++				{
++					home = homes[h].written;
++					clear_home (h);
++				}
++
++				/* GDB hasn't resumed this task: it has run into something just before
++				   it was to be held.  It stays suspended, and marked so.  */
++				if (resumed_only && resumed_only != task && held_count < MAX_TASKS)
++				{
++					held_tasks[held_count] = task;
++					held_signals[held_count] = (int)sig;
++					held_count++;
++					continue;
++				}
++
++				task_taken (task);
+ 
+-				switch (debuggerMessage->signal)
++				IExec->DebugPrintF("[GDB] %s Task %p signaled : '%s'\n",__func__,task,gdb_signal_to_name (sig));
++
++				/* The breakpoint that it has hit is gone: it has to run on */
++				if (sig == GDB_SIGNAL_TRAP && !home && !task_at_trap (this,task))
++				{
++					IExec->RestartTask (task,0);
++					continue;
++				}
++
++				stop_all_but (task);
++				sync_threads ();
++
++				ptid_t stop_ptid = ptid_t ((int)process,(long)task);
++				if (!find_thread_ptid (this,stop_ptid))
++					add_thread (this,stop_ptid);
++
++				switch (sig)
+ 				{
+ 					case GDB_SIGNAL_CHLD:
+-					{
+ 						ourstatus->set_signalled (GDB_SIGNAL_0);
+-
+ 						break;
+-					}
+ 					case GDB_SIGNAL_QUIT:
+-					{
+ 						ourstatus->set_signalled (GDB_SIGNAL_QUIT);
+-
+-						break;
+-					}
+-					case GDB_SIGNAL_TRAP:
+-					{
+-						ourstatus->set_stopped (GDB_SIGNAL_TRAP);
+-
+-						break;
+-					}
+-					case GDB_SIGNAL_SEGV:
+-					case GDB_SIGNAL_BUS:
+-					case GDB_SIGNAL_INT:
+-					case GDB_SIGNAL_FPE:
+-					case GDB_SIGNAL_ILL:
+-					case GDB_SIGNAL_ALRM:
+-					{
+-						/* Preserve the actual signal so GDB can report the exception type */
+-						ourstatus->set_stopped ((enum gdb_signal)debuggerMessage->signal);
+-
+ 						break;
+-					}
+ 					default:
+-					{
+-						IExec->DebugPrintF("[GDB] %s received unknown signal from callback %ld\n",__func__,debuggerMessage->signal);
+-
++						/* Preserve the actual signal so GDB can report the exception type */
++						ourstatus->set_stopped (sig);
+ 						break;
+-					}
+ 				}
+ 
+-				free_message (debuggerMessage);
+-				
+-				IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid );
++				return stop_ptid;
++			}
++		}
++
++		IExec->DebugPrintF("[GDB] %s Entering wait loop\n",__func__);
++
++		uint32 signal = IExec->Wait (SIGBREAKF_CTRL_D|SIGBREAKF_CTRL_C|1<<amigaos_debug_hook_data.debugger_port->mp_SigBit);
+ 
+-				return ptid;
+-			}		
++		if( ( signal & SIGBREAKF_CTRL_D ) == SIGBREAKF_CTRL_D )
++		{
++			IExec->DebugPrintF("[GDB] %s received SIGBREAKF_CTRL_D\n",__func__);
++
++			ourstatus->set_exited (0);
++
++			return main_ptid;
+ 		}
+-	}
+ 
+-	IExec->DebugPrintF("[GDB] %s@%d Leaving with ptid: 0x%08x\n",__func__,__LINE__,ptid_t::make_minus_one () );
++		if( ( signal & SIGBREAKF_CTRL_C ) == SIGBREAKF_CTRL_C )
++		{
++			IExec->DebugPrintF("[GDB] %s received SIGBREAKF_CTRL_C\n",__func__);
++
++			stop_all_but (NULL);
++			sync_threads ();
++
++			ourstatus->set_stopped (GDB_SIGNAL_TRAP);
+ 
+-	return ptid_t::make_minus_one ();
++			return main_ptid;
++		}
++	}
+ }
+ 
+ /* Fetch register REGNO from the inferior.  */
+@@ -653,7 +1305,7 @@ ppc_amigaos_nat_target::fetch_registers (struct regcache *regcache, int regno)
+ {
+ 	struct gdbarch *gdbarch = regcache->arch ();
+ 	ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (gdbarch);	
+-	struct Task *task = (struct Task *)regcache->ptid().pid();
++	struct Task *task = ptid_task (regcache->ptid ());
+ 
+ 	IExec->DebugPrintF("[GDB] %s ( regcache: %p, regno: %d (%s), task: %p)\n",__func__,regcache,regno,gdbarch_register_name( gdbarch,regno ),task);
+ 
+@@ -738,7 +1390,7 @@ ppc_amigaos_nat_target::store_registers (struct regcache *regcache, int regno)
+ {
+ 	struct gdbarch *gdbarch = regcache->arch ();
+ 	ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (gdbarch);
+-	struct Task *task = (struct Task *)regcache->ptid().pid();
++	struct Task *task = ptid_task (regcache->ptid ());
+ 
+ 	IExec->DebugPrintF("[GDB] %s ( regcache: %p, regno: %d (%s), task: %p)\n",
+ 		__func__, regcache, regno, gdbarch_register_name (gdbarch, regno), task);
+@@ -939,9 +1591,20 @@ ppc_amigaos_nat_target::wait_for_process (bool death,int ticks)
+ 		{
+ 			bool is_death = message->signal == -1 && message->flags == DM_FLAGS_TASK_FINAL;
+ 
++			if (message->signal != (uint32)-1)
++				task_taken ((struct Task *)message->process);
++
+ 			if (message->process == process && (is_death || (!death && message->signal != -1)))
+ 				return message;
+ 
++			/* It has stopped where only its end was expected: it won't end now */
++			if (death && message->process == process && message->signal != (uint32)-1)
++			{
++				end_fault = (int)message->signal;
++				free_message (message);
++				return NULL;
++			}
++
+ 			free_message (message);
+ 		}
+ 
+@@ -960,6 +1623,265 @@ ppc_amigaos_nat_target::wait_for_process (bool death,int ticks)
+ 	return NULL;
+ }
+ 
++/* Wait TICKS (1/50 s) for TASK, which is not the main one, to stop.  */
++struct debugger_message *
++ppc_amigaos_nat_target::wait_for_task (struct Task *task,int ticks)
++{
++	for (int i = 0; i < ticks; i++)
++	{
++		while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
++		{
++			if (message->signal != (uint32)-1)
++			{
++				task_taken ((struct Task *)message->process);
++				if ((struct Task *)message->process == task)
++					return message;
++			}
++
++			free_message (message);
++		}
++
++		IDOS->Delay (1);
++	}
++
++	return NULL;
++}
++
++/* Let TASK, which is suspended, run until it stands at ADDR1 or ADDR2 (0: none).
++   Return false if it doesn't get there; it is suspended in either case.  */
++bool
++ppc_amigaos_nat_target::run_task_to (struct Task *task,uint32 addr1,uint32 addr2)
++{
++	static const gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++	gdb_byte old1[4], old2[4];
++	struct debugger_message *message;
++
++	if (target_read_memory (addr1,old1,4) != 0 || target_write_memory (addr1,trap,4) != 0)
++		return false;
++	if (addr2 && (target_read_memory (addr2,old2,4) != 0 || target_write_memory (addr2,trap,4) != 0))
++		addr2 = 0;
++
++	IExec->RestartTask (task,0);
++	message = wait_for_task (task,50);
++	if (!message)
++	{
++		/* It waits for something */
++		IExec->Signal (task,task->tc_SigWait);
++		message = wait_for_task (task,100);
++	}
++	if (!message)
++	{
++		/* The last resort: a C library can take this as the end of the whole
++		   program, in the thread.  */
++		IExec->Signal (task,SIGBREAKF_CTRL_C);
++		message = wait_for_task (task,50);
++	}
++	if (!message)
++		IExec->SuspendTask (task,0);
++
++	target_write_memory (addr1,old1,4);
++	if (addr2)
++		target_write_memory (addr2,old2,4);
++
++	if (!message)
++		return false;
++	free_message (message);
++
++	CORE_ADDR pc = task_pc (task);
++	return pc == addr1 || (addr2 && pc == addr2);
++}
++
++/* Make TASK, which is suspended and stands in the program, return from its
++   outermost function of the program.  Only when the frames can be trusted:
++   the innermost one has unwind information, and each one lies above the one
++   before.  Return false, with the registers as they were, if not.  */
++bool
++ppc_amigaos_nat_target::pop_task (struct Task *task)
++{
++	const uint32 flags = RTCF_STATE | RTCF_SPECIAL | RTCF_GENERAL | RTCF_FPU;
++	struct ExceptionContext saved;
++	bool written = false;
++
++	IDebug->ReadTaskContext (task,&saved,flags);
++
++	try
++	{
++		thread_info *thr = find_thread_ptid (this,ptid_t ((int)main_task (),(long)task));
++		if (!thr)
++			return false;
++
++		registers_changed ();
++		switch_to_thread (thr);
++		reinit_frame_cache ();
++
++		frame_info_ptr frame = get_current_frame ();
++		struct frame_id outer = null_frame_id;
++		CORE_ADDR last_sp = 0;
++
++		/* An error, unless this frame is unwound from unwind information */
++		dwarf2_frame_cfa (frame);
++
++		while (frame && find_pc_section (get_frame_pc (frame)))
++		{
++			CORE_ADDR sp = get_frame_sp (frame);
++
++			if (sp <= last_sp || sp < (CORE_ADDR)(uint32)task->tc_SPLower || sp > (CORE_ADDR)(uint32)task->tc_SPUpper)
++				return false;
++			last_sp = sp;
++
++			outer = get_frame_id (frame);
++			frame = get_prev_frame (frame);
++		}
++		if (outer == null_frame_id)
++			return false;
++
++		frame = frame_find_by_id (outer);
++		if (!frame)
++			return false;
++
++		written = true;
++		frame_pop (frame);
++
++		struct regcache *regcache = get_current_regcache ();
++		ppc_gdbarch_tdep *tdep = gdbarch_tdep<ppc_gdbarch_tdep> (regcache->arch ());
++		regcache_cooked_write_unsigned (regcache,tdep->ppc_gp0_regnum + 3,RETURN_FAIL);
++	}
++	catch (const gdb_exception &)
++	{
++		if (written)
++		{
++			IDebug->WriteTaskContext (task,&saved,flags);
++			registers_changed ();
++		}
++		return false;
++	}
++
++	return true;
++}
++
++/* Make a thread or child process of the program end: its outermost function of
++   the program returns to the system.  TASK is suspended.  Return false if that
++   can't be done; the task is suspended then, too.  On success it still has to
++   be restarted.
++
++   When it is in a system function, it finishes that first: the system can
++   still be using its stack, for instance for an I/O request.  And where its
++   frames can't be trusted, as in code without unwind information, it goes on
++   to the next function further out.  */
++bool
++ppc_amigaos_nat_target::end_task (struct Task *task)
++{
++	for (int level = 0; level < 12; level++)
++	{
++		struct ExceptionContext context;
++
++		IDebug->ReadTaskContext (task,&context,RTCF_STATE | RTCF_SPECIAL | RTCF_GENERAL);
++
++		bool inside = find_pc_section (context.ip) != NULL;
++		uint32 stop1 = 0, stop2 = 0;
++
++		if (inside && pop_task (task))
++			return true;
++
++		/* The addresses that it returns to: from this function, if the link
++		   register still says so, and what the frames above have saved.  */
++		if ((context.lr & ~3) != context.ip && find_pc_section (context.lr & ~3))
++			stop1 = context.lr & ~3;
++
++		uint32 *frame = (uint32 *)context.gpr[1];
++		while (!stop2 && (APTR)frame >= task->tc_SPLower && (APTR)(frame + 2) <= task->tc_SPUpper && frame[0] > (uint32)frame)
++		{
++			frame = (uint32 *)frame[0];
++			if ((APTR)(frame + 2) <= task->tc_SPUpper)
++			{
++				uint32 addr = frame[1] & ~3;
++
++				if (addr != context.ip && addr != stop1 && find_pc_section (addr))
++					stop2 = addr;
++			}
++		}
++
++		if (!stop1)
++		{
++			stop1 = stop2;
++			stop2 = 0;
++		}
++
++		/* It doesn't run the program's code at all, or has nowhere to go */
++		if (!stop1)
++			return false;
++
++		if (!run_task_to (task,stop1,stop2))
++			return false;
++	}
++
++	return false;
++}
++
++/* End the program's other tasks.  The main one is suspended, and the breakpoints
++   are out.  What doesn't end is left to release_tasks ().  */
++void
++ppc_amigaos_nat_target::end_tasks ()
++{
++	struct Task *tasks[MAX_TASKS];
++	int ending = 0;
++
++	/* With the mutex held no task is in the hook, adding or removing itself, and
++	   none of the listed ones can have ended.  Once suspended they stay.  */
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	memcpy (tasks,amigaos_debug_hook_data.tasks,sizeof (tasks));
++	for (int i = 0; i < MAX_TASKS; i++)
++		if (tasks[i] && !task_trapped (tasks[i]) && tasks[i]->tc_State != TS_SUSPENDED)
++			IExec->SuspendTask (tasks[i],0);
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	sync_threads ();
++
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		if (!tasks[i])
++			continue;
++
++		task_taken (tasks[i]);
++
++		if (end_task (tasks[i]))
++		{
++			/* The hook stays: it takes the task out of the list when it has ended */
++			IExec->RestartTask (tasks[i],0);
++			ending++;
++		}
++		else if (task_pc (tasks[i]) && (find_pc_section (task_pc (tasks[i])) || task_home (tasks[i])))
++		{
++			/* A thread that runs the program's code, which is unloaded soon.
++			   It must not run on, and a break signal could make the C library
++			   end the whole program in it.  */
++			warning (_("A thread of the program can't be made to end.  It stays suspended."));
++			stuck_tasks[stuck_count++] = tasks[i];
++		}
++	}
++
++	for (int i = 0; ending && i < 150; i++)
++	{
++		ending = 0;
++		for (int j = 0; j < MAX_TASKS; j++)
++			if (tasks[j] && task_listed (tasks[j]))
++				ending++;
++		if (ending)
++			IDOS->Delay (1);
++	}
++
++	/* The frames of the main task are wanted next */
++	try
++	{
++		thread_info *thr = find_thread_ptid (this,ptid_t ((int)main_task (),(long)main_task ()));
++		if (thr)
++			switch_to_thread (thr);
++	}
++	catch (const gdb_exception &)
++	{
++	}
++}
++
+ /* The process that we have created ends.  It waits in amigaos_debug_kill ().  */
+ void
+ ppc_amigaos_nat_target::process_ended (struct debugger_message *message)
+@@ -969,6 +1891,7 @@ ppc_amigaos_nat_target::process_ended (struct debugger_message *message)
+ 	remove_breakpoints_inf (current_inferior ());
+ 
+ 	amigaos_death_message = NULL;
++	main_alive = false;
+ 
+ 	/* The hook is called once more when the task is removed.  GDB can be gone by then.  */
+ 	IDebug->AddDebugHook ((struct Task *)message->process,NULL);
+@@ -1023,6 +1946,14 @@ ppc_amigaos_nat_target::end_process ()
+ 	struct debugger_message *message = NULL;
+ 
+ 	inferior_abort = true;
++	end_fault = 0;
++
++	/* The other tasks run on without us.  The C library waits for the program's
++	   threads when the program ends.  */
++	remove_breakpoints_inf (current_inferior ());
++	if (inferior_entered)
++		end_tasks ();
++	release_tasks (true);
+ 
+ 	/* An earlier Ctrl-C was not for us */
+ 	IExec->SetSignal (0,SIGBREAKF_CTRL_C);
+@@ -1104,6 +2035,8 @@ ppc_amigaos_nat_target::end_process ()
+ 
+ 	if (message)
+ 		process_ended (message);
++	else if (end_fault)
++		warning (_("The program has stopped with %s while it was being ended, and stays suspended.  GDB can't quit before it has ended."),gdb_signal_to_name ((enum gdb_signal)end_fault));
+ 	else
+ 		warning (_("The program doesn't end.  GDB can't quit before it has."));
+ }
+@@ -1122,6 +2055,8 @@ ppc_amigaos_nat_target::detach (inferior *inf, int from_tty)
+ 		amigaos_death_message = NULL;
+ 	}
+ 
++	release_tasks (false);
++	main_alive = false;
+ 	IDebug->AddDebugHook (task,NULL);
+ 	IExec->RestartTask (task,0);
+ 
+@@ -1168,7 +2103,8 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 
+ 	/* Set up GDB inferior tracking */
+ 	inferior *inf = current_inferior ();
+-	inferior_ptid = ptid_t ((int)task);
++	inferior_ptid = ptid_t ((int)task,(long)task);
++	main_alive = true;
+ 	inferior_appeared (inf, (int)task);
+ 	/* So that "quit" doesn't kill it */
+ 	inf->attach_flag = true;
+@@ -1317,6 +2253,16 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 	inferior_entry = (int32 (*) (STRPTR,int32,struct ExecBase *))native->ps_Entry;
+ 	inferior_entered = inferior_abort = false;
+ 
++	/* Nothing is left of an earlier program */
++	held_count = 0;
++	phantom_count = 0;
++	stray_count = 0;
++	resumed_only = NULL;
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	memset (amigaos_debug_hook_data.tasks,0,sizeof (amigaos_debug_hook_data.tasks));
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++	memset ((void *)amigaos_debug_hook_data.trapped,0,sizeof (amigaos_debug_hook_data.trapped));
++
+ 	BPTR exec_home = ZERO;
+ 	BPTR exec_lock = IDOS->Lock( exec_file,SHARED_LOCK );
+ 	if( exec_lock )
+@@ -1370,7 +2316,8 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 	IDebug->AddDebugHook((struct Task *)amigaos_debug_hook_data.current_process,amigaos_debug_hook);
+ 	amigaos_debug_hook_used = true;
+ 
+-	inferior_ptid = ptid_t ((int)amigaos_debug_hook_data.current_process);
++	inferior_ptid = ptid_t ((int)amigaos_debug_hook_data.current_process,(long)amigaos_debug_hook_data.current_process);
++	main_alive = true;
+ 	inferior_appeared (inf,(int)amigaos_debug_hook_data.current_process);
+ 	/* We have something that executes now.  We'll be running through
+ 	 the shell at this point (if startup-with-shell is true), but the
+@@ -1513,7 +2460,60 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 	
+ 	if( (struct Task *)data->current_process != currentTask )
+ 	{
+-		IExec->DebugPrintF ("[GDB] Task: %p ('%s'), task NOT under our observation\n",currentTask,currentTask->tc_Node.ln_Name);
++		/* A thread or a child process of the program */
++		IExec->DebugPrintF ("[GDB] Task: %p ('%s'), other task of the program, message type %lu\n",currentTask,currentTask->tc_Node.ln_Name,dbgmsg->type);
++
++		switch( dbgmsg->type )
++		{
++			case DBHMT_ADDTASK:
++			{
++				int slot = -1;
++
++				IExec->MutexObtain (data->tasks_mutex);
++				for (int i = 0; i < MAX_TASKS; i++)
++				{
++					if (data->tasks[i] == currentTask)
++					{
++						slot = -1;
++						break;
++					}
++					if (!data->tasks[i] && slot < 0)
++						slot = i;
++				}
++				if (slot >= 0)
++					data->tasks[slot] = currentTask;
++				IExec->MutexRelease (data->tasks_mutex);
++
++				break;
++			}
++			case DBHMT_REMTASK:
++			{
++				IExec->MutexObtain (data->tasks_mutex);
++				for (int i = 0; i < MAX_TASKS; i++)
++					if (data->tasks[i] == currentTask)
++						data->tasks[i] = NULL;
++				IExec->MutexRelease (data->tasks_mutex);
++
++				break;
++			}
++			case DBHMT_EXCEPTION:
++			{
++				struct debugger_message *message = ppc_amigaos_nat_target->alloc_message ((struct Process *)currentTask);
++				if (!message)
++					return 0;
++
++				message->flags	= 0;
++				message->signal	= trap_to_signal( dbgmsg->message.context, message->flags );
++
++				for (int i = 0; i < MAX_TASKS; i++)
++					if (__sync_bool_compare_and_swap (&data->trapped[i],NULL,currentTask))
++						break;
++
++				IExec->PutMsg (data->debugger_port,(struct Message *)message);
++
++				return 1; /* Suspend execution */
++			}
++		}
+ 
+ 		return 0;
+ 	}
+@@ -1533,6 +2533,10 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 			message->flags	= 0;
+ 			message->signal	= trap_to_signal( dbgmsg->message.context, message->flags );
+ 
++			for (int i = 0; i < MAX_TASKS; i++)
++				if (__sync_bool_compare_and_swap (&data->trapped[i],NULL,currentTask))
++					break;
++
+ 			IExec->DebugPrintF ("[GDB] debug hook sending message: %p\n",message );
+ 
+ 			IExec->PutMsg (data->debugger_port,(struct Message *)message);
+-- 
+2.53.0
+

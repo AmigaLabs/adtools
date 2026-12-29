@@ -69,6 +69,7 @@ CROSS_CONFIGURE_ARGUMENTS=				\
 NATIVE_CFLAGS=CFLAGS="					\
 				-mcrt=$(CLIB)		\
 				-Wno-sign-compare	\
+				-std=gnu11		\
 							"
 NATIVE_CXXFLAGS=CXXFLAGS="				\
 				-mcrt=$(CLIB)		\
