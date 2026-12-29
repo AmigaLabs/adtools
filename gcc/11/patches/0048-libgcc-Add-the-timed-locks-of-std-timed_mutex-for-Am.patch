@@ -1,0 +1,78 @@
+From ab5a5de38de3faed220d7f3700d128cd3d8946c9 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:12:47 +0000
+Subject: [PATCH] libgcc: Add the timed locks of std::timed_mutex for AmigaOS
+ threads
+
+gthr-amigaos.h declares __gthread_mutex_timedlock() and
+__gthread_recursive_mutex_timedlock(), so libstdc++ offers
+std::timed_mutex and std::recursive_timed_mutex, but
+gthr-amigaos-native.c did not define them: a program that uses
+try_lock_for() or try_lock_until() did not link.
+
+A semaphore of exec can't be waited for with a time limit.  The two
+functions try it once per tick (1/50 s) until the given time, and
+return ETIMEDOUT then.
+
+The same patch for the GCC 8, 9, 10, 11, 13 and 15 series.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ libgcc/gthr-amigaos-native.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index f79607c02be1ac96d3002da1ffba157b8cbc7719..fc95b2ee0ad113cf159de3b34afb7a315c18451d 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -572,12 +572,46 @@ __gthread_recursive_mutex_unlock (__gthread_recursive_mutex_t *__mutex)
+ int
+ __gthread_recursive_mutex_destroy (__gthread_recursive_mutex_t *__mutex)
+ {
+   return __gthread_mutex_destroy ((__gthread_mutex_t*)__mutex);
+ }
+ 
++/**
++ * Lock the mutex, or give up at the given time.  A semaphore of exec can't be
++ * waited for with a time limit, so this asks for it once per tick (1/50 s)
++ * until then.  The mutex is tried at least once, also when the time is over.
++ */
++int
++__gthread_mutex_timedlock (__gthread_mutex_t *__mutex,
++                           const __gthread_time_t *abs_timeout)
++{
++  for (;;)
++    {
++      struct timeval tv_now;
++      int err = __gthread_mutex_trylock (__mutex);
++
++      if (err != EBUSY)
++        return err;
++
++      gettimeofday (&tv_now, 0);
++      if ((long long)tv_now.tv_sec > (long long)abs_timeout->seconds
++          || ((long long)tv_now.tv_sec == (long long)abs_timeout->seconds
++              && (long long)tv_now.tv_usec * 1000 >= (long long)abs_timeout->nanoseconds))
++        return ETIMEDOUT;
++
++      idos->Delay (1);
++    }
++}
++
++int
++__gthread_recursive_mutex_timedlock (__gthread_recursive_mutex_t *__mutex,
++                                     const __gthread_time_t *abs_timeout)
++{
++  return __gthread_mutex_timedlock ((__gthread_mutex_t*)__mutex, abs_timeout);
++}
++
+ /******************************************************************************/
+ 
+ static threadstore_t *threadstore;
+ static __gthread_once_t threadstore_once = __GTHREAD_ONCE_INIT;
+ 
+ /**
+-- 
+2.53.0
+

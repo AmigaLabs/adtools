@@ -14,6 +14,7 @@ TESTS = \
 	test-thread \
 	test-thread-exit \
 	test-condition-variable \
+	test-timed-mutex \
 	test-wchar \
 	test-pthread-option
 
@@ -47,6 +48,11 @@ test-thread-exit: test-thread-exit.cpp
 # "first" and "notify" crash without the patch "Make condition variables work in
 # threads that AmigaOS started".
 test-condition-variable: test-condition-variable.cpp
+	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
+
+# Doesn't link without the patch "Add the timed locks of std::timed_mutex for
+# AmigaOS threads".
+test-timed-mutex: test-timed-mutex.cpp
 	$(CPP) -std=c++11 -O2 -athread=native $< -o $@
 
 test-wchar: test-wchar.cpp
