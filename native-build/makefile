@@ -297,6 +297,10 @@ ifneq ($(CLIB4_SUPPORT),)
 GCC_CROSS_DONE_DEPENDENCY+=clib4-cross-done-$(GCC_VERSION)
 endif
 gcc-cross-done-$(GCC_VERSION): $(GCC_CROSS_DONE_DEPENDENCY)
+# GCC's configure finds no C library headers where it looks for them, and sets
+# inhibit_libc. libgcov is then built without its functions, and --coverage
+# and -fprofile-generate don't link. The C libraries are installed by now.
+	sed -i 's/^inhibit_libc = true/inhibit_libc = false/' $(ROOT_DIR)/gcc-cross-build-$(GCC_VERSION)/gcc/Makefile
 # Compile remaining
 	$(MAKE) -C $(ROOT_DIR)/gcc-cross-build-$(GCC_VERSION)
 	$(MAKE) -C $(ROOT_DIR)/gcc-cross-build-$(GCC_VERSION) install
