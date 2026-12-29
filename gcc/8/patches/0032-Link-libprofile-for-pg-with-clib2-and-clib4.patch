@@ -1,0 +1,43 @@
+From fed16cefb1ec2e674c6370014da2f1b767e394a2 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:43:05 +0000
+Subject: [PATCH] Link libprofile for -pg with clib2 and clib4
+
+A program built with -pg for clib2 or clib4 did not link: "undefined
+reference to `_mcount'".  Both libraries have the profiling code in
+libprofile.a, not in libc.a as newlib has, and the compiler never asked
+for it.
+
+LIB_SPEC now adds -lprofile for -pg and -p when -mcrt=clib2,
+-mcrt=clib2-ts or -mcrt=clib4 is given.
+
+The same patch for the GCC 8, 9, 10, 11, 13 and 15 series.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gcc/config/rs6000/amigaos.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 2c9eb4fbc48c6d1fe0c267a43305f3301814ebf4..eb20b51b14b38317f1e25333e1cc1b17e65a4a4d 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -334,13 +334,13 @@ mcrt=libnix: %(endfile_libnix); \
+ mcrt=newlib: %(endfile_newlib); \
+ mcrt=default|!mcrt=*: %(endfile_amiga_default); \
+ : %eInvalid C runtime library}"
+ 
+ #undef LIB_SPEC
+ #define LIB_SPEC "\
+---start-group %{pthread:-lpthread} -lc --end-group"
++--start-group %{pthread:-lpthread} %{pg|p:%{mcrt=clib2|mcrt=clib2-ts|mcrt=clib4:-lprofile}} -lc --end-group"
+ 
+ #undef TARGET_DEFAULT
+ #define TARGET_DEFAULT 0
+ 
+ #undef SUBTARGET_EXTRA_SPECS
+ #define SUBTARGET_EXTRA_SPECS \
+-- 
+2.53.0
+
