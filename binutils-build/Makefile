@@ -49,7 +49,8 @@ CROSS_CFLAGS=CFLAGS="					\
 				-Wno-sign-compare	\
 							"
 CROSS_CONFIGURE_ARGUMENTS=				\
-				--disable-plugins	\
+				--enable-plugins	\
+				--disable-readline	\
 				--disable-gdb		\
 				--disable-sim		\
 				--target=ppc-amigaos	\
