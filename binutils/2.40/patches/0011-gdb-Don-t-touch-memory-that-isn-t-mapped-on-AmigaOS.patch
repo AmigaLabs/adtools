@@ -1,0 +1,86 @@
+From 84df39e91650a2b0050f1a84e894f7d7ef793eb7 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:40:14 +0000
+Subject: [PATCH 11/13] gdb: Don't touch memory that isn't mapped on AmigaOS
+
+xfer_partial () refused only address 0.  Anything else was copied in
+supervisor state, so "x/4xw 0x10", or a wrong pointer in the program
+while GDB unwinds its frames, was an exception in GDB itself.
+
+Go page by page and stop at the first one that isn't mapped; report an
+error when nothing could be transferred.  Only a write to a read-only
+page changes that page's attributes, and it gets its own back, not those
+of the first page of the range.
+---
+ gdb/ppc-amigaos-nat.c | 46 ++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 1cb40596..3f9a5608 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -849,27 +849,49 @@ ppc_amigaos_nat_target::xfer_partial (enum target_object object,const char *anne
+ 			}
+ 			else
+ 			{
++				/* Only what is mapped: a wrong pointer in the program, or a
++				   frame that doesn't exist, must not crash GDB.  The pages keep
++				   their own attributes.  */
++				const ULONGEST page = 4096;
++				ULONGEST done = 0;
+ 				APTR user_stack = IExec->SuperState();
+ 
+-				ULONG currentAttrs = IMMU->GetMemoryAttrs( (APTR)offset,0 );
+-				IMMU->SetMemoryAttrs ( (APTR)offset,len,MEMATTRF_READ_WRITE );
+-
+-				if (readbuf) 
+-				{
+-					IExec->CopyMem( (APTR)offset,(APTR)readbuf,len );
+-				}
+-				else // if(writebuf)
++				while (done < len)
+ 				{
+-					IExec->CopyMem( (APTR)writebuf,(APTR)offset,len );
+-					IExec->CacheClearE( (APTR)offset,len,CACRF_ClearI );
+-				}
++					ULONGEST at = offset + done;
++					ULONGEST part = page - (at & (page - 1));
++					ULONG attrs = at > 0xffffffffULL ? MEMATTRF_NOT_MAPPED : IMMU->GetMemoryAttrs ((APTR)(uint32)at,0);
+ 
+-				IMMU->SetMemoryAttrs( (APTR)offset,len,currentAttrs );
++					if (attrs & MEMATTRF_NOT_MAPPED)
++						break;
++					if (part > len - done)
++						part = len - done;
++
++					if (readbuf)
++						IExec->CopyMem ((APTR)(uint32)at,(APTR)(readbuf + done),part);
++					else
++					{
++						bool readonly = (attrs & MEMATTRF_RW_MASK) == MEMATTRF_SUPER_RO_USER_RO;
++
++						if (readonly)
++							IMMU->SetMemoryAttrs ((APTR)(uint32)(at & ~(page - 1)),page,(attrs & ~MEMATTRF_RW_MASK) | MEMATTRF_READ_WRITE);
++						IExec->CopyMem ((APTR)(writebuf + done),(APTR)(uint32)at,part);
++						IExec->CacheClearE ((APTR)(uint32)at,part,CACRF_ClearI);
++						if (readonly)
++							IMMU->SetMemoryAttrs ((APTR)(uint32)(at & ~(page - 1)),page,attrs);
++					}
++
++					done += part;
++				}
+ 
+ 				if (user_stack)
+ 				{
+ 					IExec->UserState( user_stack );
+ 				}
++
++				if (!done)
++					return TARGET_XFER_E_IO;
++				len = done;
+ 			}
+ 
+ 			*xfered_len = len;
+-- 
+2.53.0
+
