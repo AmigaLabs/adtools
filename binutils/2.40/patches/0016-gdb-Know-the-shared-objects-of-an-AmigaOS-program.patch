@@ -1,0 +1,390 @@
+From ead72db6b4da0a75d611fe63c02ccbc146fbdb78 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:35:56 +0000
+Subject: [PATCH] gdb: Know the shared objects of an AmigaOS program
+
+Of a program linked with -use-dynld GDB knew only the program itself.
+"info sharedlibrary" had nothing, a breakpoint on a function of a shared
+object was put on the stub in the program that calls it, and there was
+no name, line or variable for anything inside the object.
+
+- The native target makes GDB's library list (TARGET_OBJECT_LIBRARIES)
+  from what elf.library tells about the loaded program: each object's
+  name and where each of its sections is.  The loader has loaded the
+  objects by the time GDB has the program, so the list is made once,
+  then; GDB reads their symbols before the program runs.
+- The architecture uses solib-target.c for it.  A shared object is
+  loaded like a program, each group of sections where there is room, so
+  the list has one entry per section.
+- solib-target.c showed the first entry as the object's lowest address.
+  An entry is what is added to a section's address in the file; with a
+  file that isn't linked at address 0 the two differ.
+- The pages of an object's code are made writable with the program's,
+  so a task that is busy inside an object is held like any other.  The
+  list of pages is brought up to date when GDB reads an object's
+  symbols later ("set auto-solib-add off", then "sharedlibrary").
+
+- elfread.c reads the dynamic symbols of an AmigaOS file also when it
+  has a symbol table.  The system's libc.so keeps a symbol table with a
+  few of its names, and printf in the dynamic table alone; "break
+  printf" would find only the stub in the program, which GDB no longer
+  takes for the function once it knows the shared objects.
+
+An object that the program opens later with dlopen() is not seen.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/elfread.c          |   8 ++
+ gdb/ppc-amigaos-nat.c  | 183 ++++++++++++++++++++++++++++++++++++++---
+ gdb/ppc-amigaos-tdep.c |   4 +
+ gdb/solib-target.c     |   6 +-
+ 4 files changed, 189 insertions(+), 12 deletions(-)
+
+diff --git a/gdb/elfread.c b/gdb/elfread.c
+index 64aeb239..7e9cfefc 100644
+--- a/gdb/elfread.c
++++ b/gdb/elfread.c
+@@ -22,6 +22,7 @@
+ #include "defs.h"
+ #include "bfd.h"
+ #include "elf-bfd.h"
++#include "osabi.h"
+ #include "elf/common.h"
+ #include "elf/internal.h"
+ #include "elf/mips.h"
+@@ -256,6 +257,13 @@ elf_symtab_read (minimal_symbol_reader &reader,
+   int elf_make_msymbol_special_p
+     = gdbarch_elf_make_msymbol_special_p (gdbarch);
+ 
++  /* The shared objects of AmigaOS keep a symbol table that has only some
++     of their global names: libc.so has its mathematical functions there,
++     and printf in the dynamic table alone.  So the dynamic table is read
++     as for a stripped file; a name that is in both is entered once.  */
++  if (type == ST_DYNAMIC && gdbarch_osabi (gdbarch) == GDB_OSABI_AMIGAOS)
++    stripped = 1;
++
+   for (i = 0; i < number_of_symbols; i++)
+     {
+       sym = symbol_table[i];
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 35975358..99877961 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -35,6 +35,8 @@
+ #include "gdbthread.h"
+ #include "frame-unwind.h"
+ #include "dwarf2/frame.h"
++#include "gdb_bfd.h"
++#include "gdbsupport/xml-utils.h"
+ #include <vector>
+ #include <algorithm>
+ 
+@@ -343,14 +345,38 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	};
+ 	std::vector<code_page> code_pages;
+ 	struct Task *code_owner = NULL;
++	int code_files = 0;
++
++	/* The files that GDB has read for the program: itself and its shared
++	   objects */
++	int count_files ()
++	{
++		int n = 0;
++
++		if (current_program_space)
++			for (objfile *objf : current_program_space->objfiles ())
++				if (objf)
++					n++;
++
++		return n;
++	}
+ 
+ 	void open_code ();
+ 	void close_code ();
+ 
++	/* The program's shared objects, as the library list that GDB reads with
++	   TARGET_OBJECT_LIBRARIES.  It is made when the program has been loaded:
++	   the loader has loaded them by then, and no task of the program can be
++	   inside elf.library.  */
++	std::string libraries;
++	void list_libraries (BPTR seglist);
++
+ 	void forget_code ()
+ 	{
+ 		code_pages.clear ();
+ 		code_owner = NULL;
++		code_files = 0;
++		libraries.clear ();
+ 	}
+ 
+ 	bool code_is_open (CORE_ADDR addr,ULONGEST len)
+@@ -1155,12 +1181,20 @@ ppc_amigaos_nat_target::thread_name (thread_info *thr)
+ void
+ ppc_amigaos_nat_target::open_code ()
+ {
+-	code_pages.clear ();
++	/* Called again when GDB has read another file of the program, a shared
++	   object whose symbols were asked for later: what is open stays as it
++	   is, with what it was before.  */
++	if (code_owner != main_task ())
++		code_pages.clear ();
+ 	code_owner = main_task ();
++	code_files = count_files ();
+ 
+ 	if (!IMMU || !current_program_space)
+ 		return;
+ 
++	std::vector<code_page> fresh;
++	auto by_address = [] (const code_page &a,const code_page &b) { return a.addr < b.addr; };
++
+ 	for (objfile *objf : current_program_space->objfiles ())
+ 	{
+ 		struct obj_section *osect;
+@@ -1172,16 +1206,20 @@ ppc_amigaos_nat_target::open_code ()
+ 		{
+ 			if (osect->the_bfd_section->flags & SEC_CODE)
+ 				for (CORE_ADDR page = osect->addr () & ~(CORE_ADDR)4095; page < osect->endaddr () && page <= 0xfffff000ULL; page += 4096)
+-					code_pages.push_back ({ (uint32)page,0,false });
++					fresh.push_back ({ (uint32)page,0,false });
+ 		}
+ 	}
+ 
+-	std::sort (code_pages.begin (),code_pages.end (),[] (const code_page &a,const code_page &b) { return a.addr < b.addr; });
+-	code_pages.erase (std::unique (code_pages.begin (),code_pages.end (),[] (const code_page &a,const code_page &b) { return a.addr == b.addr; }),code_pages.end ());
++	std::sort (fresh.begin (),fresh.end (),by_address);
++	fresh.erase (std::unique (fresh.begin (),fresh.end (),[] (const code_page &a,const code_page &b) { return a.addr == b.addr; }),fresh.end ());
++
++	/* code_pages is sorted, and stays so until the loop is over */
++	fresh.erase (std::remove_if (fresh.begin (),fresh.end (),[&] (const code_page &p)
++		{ return std::binary_search (code_pages.begin (),code_pages.end (),p,by_address); }),fresh.end ());
+ 
+ 	APTR user_stack = IExec->SuperState ();
+ 
+-	for (code_page &p : code_pages)
++	for (code_page &p : fresh)
+ 	{
+ 		p.attrs = IMMU->GetMemoryAttrs ((APTR)p.addr,0);
+ 		if (!(p.attrs & MEMATTRF_NOT_MAPPED) && (p.attrs & MEMATTRF_RW_MASK) == MEMATTRF_SUPER_RO_USER_RO)
+@@ -1195,10 +1233,13 @@ ppc_amigaos_nat_target::open_code ()
+ 		IExec->UserState (user_stack);
+ 
+ 	/* Only what can be written now */
+-	code_pages.erase (std::remove_if (code_pages.begin (),code_pages.end (),[] (const code_page &p)
+-		{ return (p.attrs & MEMATTRF_NOT_MAPPED) || (!p.changed && (p.attrs & MEMATTRF_RW_MASK) != MEMATTRF_READ_WRITE); }),code_pages.end ());
++	for (const code_page &p : fresh)
++		if (!(p.attrs & MEMATTRF_NOT_MAPPED) && (p.changed || (p.attrs & MEMATTRF_RW_MASK) == MEMATTRF_READ_WRITE))
++			code_pages.push_back (p);
++
++	std::sort (code_pages.begin (),code_pages.end (),by_address);
+ 
+-	IExec->DebugPrintF ("[GDB] %s: %ld pages of code are writable now\n",__func__,(long)code_pages.size ());
++	IExec->DebugPrintF ("[GDB] %s: %ld pages of code are writable now, %ld files\n",__func__,(long)code_pages.size (),(long)code_files);
+ }
+ 
+ /* Give the pages their attributes back.  The program is still loaded, and none
+@@ -1229,7 +1270,7 @@ ppc_amigaos_nat_target::resume (ptid_t ptid,int step,enum gdb_signal signal)
+ 	IExec->DebugPrintF("[GDB] %s ( step: %d, gdb_signal: %d, pid: %p, lwp: %p )\n",__func__,step,signal,(APTR)ptid.pid (),(APTR)ptid.lwp ());
+ 
+ 	/* Every task stands at a safe place now */
+-	if (main_alive && code_owner != main_task ())
++	if (main_alive && (code_owner != main_task () || code_files != count_files ()))
+ 		open_code ();
+ 
+ 	if (ptid == minus_one_ptid || ptid.is_pid ())
+@@ -1722,9 +1763,21 @@ ppc_amigaos_nat_target::xfer_partial (enum target_object object,const char *anne
+ 
+ 		case TARGET_OBJECT_LIBRARIES:
+ 		{
+-			IExec->DebugPrintF("[GDB] %s tansferfed object library '%s' failed, aka not supported yet\n",__func__,annex);
++			static const char none[] = "<library-list/>\n";
++			const char *list = libraries.empty () ? none : libraries.c_str ();
++			ULONGEST size = strlen (list);
++
++			if (!readbuf)
++				return TARGET_XFER_E_IO;
++			if (offset >= size)
++				return TARGET_XFER_EOF;
+ 
+-			return TARGET_XFER_E_IO;			
++			if (len > size - offset)
++				len = size - offset;
++			memcpy (readbuf,list + offset,len);
++			*xfered_len = len;
++
++			return TARGET_XFER_OK;
+ 		}
+ 		break;
+ 
+@@ -2289,7 +2342,10 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 	{
+ 		BPTR seglist = IDOS->GetProcSegList ((struct Process *)task,GPSLF_CLI|GPSLF_SEG|GPSLF_RUN);
+ 		if (seglist)
++		{
+ 			ppc_amigaos_relocate_sections (get_exec_file (0),seglist);
++			list_libraries (seglist);
++		}
+ 	}
+ 
+ 	if (from_tty)
+@@ -2298,6 +2354,110 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 	IExec->DebugPrintF("[GDB] %s attached to task %p ('%s')\n", __func__, task, task->tc_Node.ln_Name);
+ }
+ 
++/* One shared object of the program, as elf.library names it */
++struct amigaos_so
++{
++	std::string name;
++	Elf32_Handle handle;
++};
++
++static ULONG
++amigaos_so_hook (struct Hook *hook,Elf32_Handle root,struct GetSOLibMsg *msg)
++{
++	std::vector<amigaos_so> *list = (std::vector<amigaos_so> *)hook->h_Data;
++
++	if (msg->SOLibName && msg->SOLibHandle)
++		list->push_back ({ (const char *)msg->SOLibName,msg->SOLibHandle });
++
++	return 0;
++}
++
++/* Make the library list of the program that was loaded as SEGLIST.
++
++   A shared object is loaded like a program: its code, its read-only data
++   and its data each go where there is room.  So the list has one entry per
++   section, in the order of the sections of the file that have SEC_ALLOC,
++   which is how solib-target.c reads it.  An entry is the distance from the
++   section's address in the file to where it is.  */
++void
++ppc_amigaos_nat_target::list_libraries (BPTR seglist)
++{
++	Elf32_Handle handle = 0;
++	std::vector<amigaos_so> list;
++	struct Hook hook;
++
++	libraries.clear ();
++
++	if (!seglist || 1 != IDOS->GetSegListInfoTags (seglist,GSLI_ElfHandle,&handle,TAG_DONE) || !handle)
++		return;
++
++	memset (&hook,0,sizeof (hook));
++	hook.h_Entry = (HOOKFUNC)amigaos_so_hook;
++	hook.h_Data = &list;
++	IElf->GetSOHandles (handle,&hook);
++
++	libraries = "<library-list>\n";
++
++	for (const amigaos_so &so : list)
++	{
++		gdb_bfd_ref_ptr abfd;
++
++		try
++		{
++			abfd = gdb_bfd_open (so.name.c_str (),gnutarget);
++		}
++		catch (const gdb_exception_error &)
++		{
++		}
++
++		if (abfd == NULL || !bfd_check_format (abfd.get (),bfd_object))
++		{
++			IExec->DebugPrintF ("[GDB] %s: '%s' can't be read\n",__func__,so.name.c_str ());
++			continue;
++		}
++
++		/* As for the program: a copy of the handle, and nothing is loaded */
++		Elf32_Handle copy = IElf->OpenElfTags (OET_ElfHandle,so.handle,OET_ReadOnlyCopy,TRUE,TAG_DONE);
++		if (!copy)
++			continue;
++
++		std::string entry = "<library name=\"" + xml_escape_text (so.name.c_str ()) + "\">\n";
++		CORE_ADDR distance = 0;
++		bool found = false;
++
++		for (asection *section : gdb_bfd_sections (abfd.get ()))
++		{
++			if (!(bfd_section_flags (section) & SEC_ALLOC))
++				continue;
++
++			void *address = IElf->GetSectionTags (copy,
++				GST_SectionName, section->name,
++				GST_Load, FALSE,
++				TAG_DONE);
++
++			/* An empty section has no place: it goes with the one before */
++			if (address)
++			{
++				distance = (CORE_ADDR)(uint32)address - bfd_section_vma (section);
++				found = true;
++			}
++
++			entry += "<section address=\"0x";
++			entry += phex_nz (distance,sizeof (distance));
++			entry += "\"/>\n";
++		}
++
++		IElf->CloseElfTags (copy,CET_ReClose,TRUE,TAG_DONE);
++
++		IExec->DebugPrintF ("[GDB] %s: '%s' %s\n",__func__,so.name.c_str (),found ? "listed" : "has no section in memory");
++
++		if (found)
++			libraries += entry + "</library>\n";
++	}
++
++	libraries += "</library-list>\n";
++}
++
+ void
+ ppc_amigaos_relocate_sections (const char *exec_file,BPTR exec_seglist) 
+ {
+@@ -2505,6 +2665,7 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 	init_wait_for_inferior ();
+ 
+ 	ppc_amigaos_relocate_sections (exec_file,(BPTR)dmsg->seglist);
++	list_libraries ((BPTR)dmsg->seglist);
+ 
+ 	IExec->DebugPrintF("[GDB] %s inferior_ptid=0x%08x inf=%p thr=%p\n",__func__,inferior_ptid.pid(),inf,thr);
+ }
+diff --git a/gdb/ppc-amigaos-tdep.c b/gdb/ppc-amigaos-tdep.c
+index 97707f96..562df4da 100644
+--- a/gdb/ppc-amigaos-tdep.c
++++ b/gdb/ppc-amigaos-tdep.c
+@@ -22,6 +22,7 @@
+ #include "gdbarch.h"
+ #include "ppc-tdep.h"
+ #include "objfiles.h"
++#include "solib-target.h"
+ 
+ static int
+ ppc_amigaos_has_shared_address_space (struct gdbarch *gdbarch)
+@@ -196,6 +197,9 @@ ppc_amigaos_init_abi (struct gdbarch_info info, struct gdbarch *gdbarch)
+ 	/* Canonical paths on this target look like `SYS:Utilities/Clock', for example.  */
+ 	set_gdbarch_has_amiga_based_file_system (gdbarch, 1);
+ 
++	/* The shared objects of a program come as a list from the target */
++	set_gdbarch_so_ops (gdbarch, &solib_target_so_ops);
++
+ 	/* Everything runs in the same address space, but might have a private address area */
+ 	set_gdbarch_has_shared_address_space (gdbarch, ppc_amigaos_has_shared_address_space);
+ 
+diff --git a/gdb/solib-target.c b/gdb/solib-target.c
+index 6eb0d171..0e37e031 100644
+--- a/gdb/solib-target.c
++++ b/gdb/solib-target.c
+@@ -345,7 +345,11 @@ Could not relocate shared library \"%s\": wrong number of ALLOC sections"),
+ 		    {
+ 		      CORE_ADDR low, high;
+ 
+-		      low = li->section_bases[i];
++		      /* An entry is what is added to the section's address
++			 in the file: with a file that isn't linked at 0 the
++			 two differ.  */
++		      low = (bfd_section_vma (sect)
++			     + li->section_bases[bases_index]);
+ 		      high = low + bfd_section_size (sect) - 1;
+ 
+ 		      if (low < so->addr_low)
+-- 
+2.53.0
+
