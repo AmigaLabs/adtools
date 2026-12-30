@@ -1,7 +1,7 @@
 From 6fa0b640edf7acf48df2021f5d2b42221a7123b9 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 16:31:48 +0100
-Subject: [PATCH 2/5] AmigaOS 4: keep strip imports local to the current input
+Subject: [PATCH 2/6] AmigaOS 4: keep strip imports local to the current input
 
 The command-line keep table spans all inputs. Adding names owned by
 an input BFD could crash strip on the next file or preserve unrelated

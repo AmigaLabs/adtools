@@ -1,0 +1,67 @@
+From e0015c02d586a5a31ae4d947a19cdce60fc53f71 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Wed, 30 Dec 2026 23:27:10 +0100
+Subject: [PATCH 6/6] libiberty: keep Amiga path helpers available to cross GDB
+
+Use ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM for the explicit Amiga helpers used by gdb/filesystem.c and filesystem.h. Keep host defaults such as lbasename and STRIP_DRIVE_SPEC conditional on the native host.
+---
+ include/filenames.h   | 4 ++--
+ libiberty/lbasename.c | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/include/filenames.h b/include/filenames.h
+index 970c9594cbbba079883f49f85b17c917fdeeb1f6..06b1d74c3ab9cea7de284f71267ffab997266296 100644
+--- a/include/filenames.h
++++ b/include/filenames.h
+@@ -25,13 +25,13 @@ Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston, MA 02110-1301, USA.
+ 
+ #ifndef FILENAMES_H
+ #define FILENAMES_H
+ 
+ #include "hashtab.h" /* for hashval_t */
+ 
+-#if defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#ifdef ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM
+ #include <string.h>
+ #endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -84,13 +84,13 @@ extern "C" {
+ #endif
+ 
+ #define IS_DOS_DIR_SEPARATOR(c) IS_DIR_SEPARATOR_1 (1, c)
+ #define IS_DOS_ABSOLUTE_PATH(f) IS_ABSOLUTE_PATH_1 (1, f)
+ #define HAS_DOS_DRIVE_SPEC(f) HAS_DRIVE_SPEC_1 (1, f)
+ 
+-#if defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#ifdef ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM
+ #define IS_AMIGOS_DIR_SEPARATOR(c) ((c) == '/' || (c) == ':')
+ #define IS_AMIGOS_ABSOLUTE_PATH(f) HAS_AMIGOS_DRIVE_SPEC(f)
+ #define HAS_AMIGOS_DRIVE_SPEC(f) (strchr ((f), ':') != NULL )
+ #endif
+ 
+ #define IS_UNIX_DIR_SEPARATOR(c) IS_DIR_SEPARATOR_1 (0, c)
+diff --git a/libiberty/lbasename.c b/libiberty/lbasename.c
+index 4b56bded809e327ceca16195185c4c1f56050af5..9d344388f49a0d6e687748f819e1486008161640 100644
+--- a/libiberty/lbasename.c
++++ b/libiberty/lbasename.c
+@@ -70,13 +70,13 @@ dos_lbasename (const char *name)
+     if (IS_DOS_DIR_SEPARATOR (*name))
+       base = name + 1;
+ 
+   return base;
+ }
+ 
+-#ifdef HAVE_AMIGA_BASED_FILE_SYSTEM
++#ifdef ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM
+ const char *
+ amiga_lbasename (const char *name)
+ {
+   const char *base = name;
+ 
+   /* The last slash or volume separator starts the basename.  */
+-- 
+2.55.0
+

@@ -1,7 +1,7 @@
 From a978476bff50aee32620a3c0e974ccc15f3a4ee1 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 17:23:54 +0100
-Subject: [PATCH 17/24] AmigaOS 4: reclaim native thread keys and their task
+Subject: [PATCH 17/25] AmigaOS 4: reclaim native thread keys and their task
  records
 
 Return every association to the item pool when a key is deleted.

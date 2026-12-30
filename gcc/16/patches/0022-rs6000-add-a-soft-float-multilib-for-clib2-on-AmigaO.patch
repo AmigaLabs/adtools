@@ -1,7 +1,7 @@
 From 35dc9163d430c8f8240197f8393d75fc5cd1a15e Mon Sep 17 00:00:00 2001
 From: Stefan Reinauer <stefan.reinauer@coreboot.org>
 Date: Sun, 1 Nov 2026 00:30:34 -0700
-Subject: [PATCH 22/24] rs6000: add a soft float multilib for clib2 on AmigaOS
+Subject: [PATCH 22/25] rs6000: add a soft float multilib for clib2 on AmigaOS
  4
 
 -msoft-float couldn't link anything that used a double: libgcc is built

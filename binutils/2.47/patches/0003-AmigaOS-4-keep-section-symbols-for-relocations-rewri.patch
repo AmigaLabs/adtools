@@ -1,7 +1,7 @@
 From 7061e3b73d6b457ac7e9b6bb2637b77e4e19f7c4 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 16:44:32 +0100
-Subject: [PATCH 3/5] AmigaOS 4: keep section symbols for relocations rewritten
+Subject: [PATCH 3/6] AmigaOS 4: keep section symbols for relocations rewritten
  by strip
 
 Keep HAS_RELOC and generate section symbols when stripping Amiga ELF

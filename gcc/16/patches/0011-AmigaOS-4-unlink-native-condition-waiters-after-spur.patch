@@ -1,7 +1,7 @@
 From 279d7fb7e98de7251806554e183feaa08fc1c58f Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 15:06:21 +0100
-Subject: [PATCH 11/24] AmigaOS 4: unlink native condition waiters after
+Subject: [PATCH 11/25] AmigaOS 4: unlink native condition waiters after
  spurious wakes
 
 SIGF_SINGLE does not imply a notification. A task may wake up

@@ -1,7 +1,7 @@
 From 24eeb63f3d08c9cf41d784f57051af55cfdc3d69 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Mon, 28 Dec 2026 18:50:33 +0100
-Subject: [PATCH 21/24] AmigaOS 4: check target binutils before passing
+Subject: [PATCH 21/25] AmigaOS 4: check target binutils before passing
  --plugin
 
 When cross-building native GCC, a working cross compiler may
