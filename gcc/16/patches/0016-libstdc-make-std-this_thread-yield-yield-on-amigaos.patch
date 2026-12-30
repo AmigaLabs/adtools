@@ -1,7 +1,7 @@
 From 8f438963fe16809f607986077837308926925e5d Mon Sep 17 00:00:00 2001
 From: Bernie Innocenti <bernie@codewiz.org>
 Date: Thu, 12 Nov 2026 16:36:37 +0900
-Subject: [PATCH 16/23] libstdc++: make std::this_thread::yield() yield on
+Subject: [PATCH 16/24] libstdc++: make std::this_thread::yield() yield on
  amigaos
 
 Define _GLIBCXX_USE_SCHED_YIELD, which only makes the headers call

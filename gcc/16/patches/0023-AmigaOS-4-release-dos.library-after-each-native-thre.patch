@@ -1,7 +1,7 @@
 From 725bb215d79752ce87a611779a7c24d4896d9579 Mon Sep 17 00:00:00 2001
 From: Marlon Beijer <marlon@eevul.org>
 Date: Tue, 29 Dec 2026 14:58:20 +0100
-Subject: [PATCH 23/23] AmigaOS 4: release dos.library after each native thread
+Subject: [PATCH 23/24] AmigaOS 4: release dos.library after each native thread
  operation
 
 As reported by https://github.com/derfsss in AmigaLabs/adtools#77,
