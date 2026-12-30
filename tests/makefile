@@ -35,7 +35,9 @@ test-thread: test-thread.cpp
 #	$(CPP) -ggdb $@.o -o $@ -std=c++11 -lpthread -Wl,-Map=$@.map,--cref -Wl,--gc-sections -Wl,--verbose -Wl,-T,test-thread-ldscript
 
 test-thread-direct: test-thread.cpp ../gcc/repo/libgcc/gthr-amigaos-native.c
-	$(CPP) test-thread.cpp ../gcc/repo/libgcc/gthr-amigaos-native.c -ggdb -ffunction-sections -fdata-sections -Wl,--gc-sections -std=c++11 -o $@
+	$(CPP) -std=c++11 -ggdb -ffunction-sections -fdata-sections -c $< -o $@.o
+	# Link with gcc so g++ does not add a second copy of the thread runtime.
+	$(CC) $@.o ../gcc/repo/libgcc/gthr-amigaos-native.c -ggdb -ffunction-sections -fdata-sections -Wl,--gc-sections -lstdc++ -o $@
 
 test-wchar: test-wchar.cpp
 	$(CPP) test-wchar.cpp -std=c++11 -mcrt=clib2 -o $@ -H
@@ -44,7 +46,7 @@ test-pthread-option: test-pthread-option.c
 	$(CC) -o $@ $< -pthread -mcrt=clib4
 
 test-tls: test-tls.cpp
-	$(CPP) -g $< -o $@ ../gcc/repo/libgcc/gthr-amigaos-native.c -Wl,--cref -Wl,-M=$@.map
+	$(CPP) -std=c++11 -athread=native -g $< -o $@ -Wl,--cref -Wl,-M=$@.map
 
 test-checktags.o: test-checktags.c
 	$(XGCC) $< -c
@@ -160,7 +162,7 @@ $(eval $(call QEMU_RUN,test-baserel-large))
 .PHONY: clean
 clean:
 	rm -Rf \
-		$(TESTS) \
+		$(TESTS) test-thread-direct test-thread-direct.o test-tls \
 		$(TESTS:%=%.o) \
 		$(TESTS:%=%.S) \
 		$(TESTS:%=%-o1.c) \

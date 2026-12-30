@@ -1,0 +1,63 @@
+From 8f438963fe16809f607986077837308926925e5d Mon Sep 17 00:00:00 2001
+From: Bernie Innocenti <bernie@codewiz.org>
+Date: Thu, 12 Nov 2026 16:36:37 +0900
+Subject: [PATCH 16/25] libstdc++: make std::this_thread::yield() yield on
+ amigaos
+
+Define _GLIBCXX_USE_SCHED_YIELD, which only makes the headers call
+__gthread_yield(): without it yield(), the atomic waits' and std::lock's
+spins never gave up the CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libstdc++-v3/acinclude.m4 | 5 +++++
+ libstdc++-v3/configure    | 5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/libstdc++-v3/acinclude.m4 b/libstdc++-v3/acinclude.m4
+index a615692e7beb39723929be98a541d77dbe28ede3..a9a4abdb7aa17766bd6b04f9f26ce6700756274a 100644
+--- a/libstdc++-v3/acinclude.m4
++++ b/libstdc++-v3/acinclude.m4
+@@ -1814,12 +1814,17 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
+       solaris*)
+         ac_has_clock_monotonic=yes
+         ac_has_clock_realtime=yes
+         ac_has_nanosleep=yes
+         ac_has_sched_yield=yes
+         ;;
++      amigaos*)
++        # _GLIBCXX_USE_SCHED_YIELD only makes the headers call
++        # __gthread_yield(), which the AmigaOS thread models provide.
++        ac_has_sched_yield=yes
++        ;;
+       uclinux*)
+         ac_has_nanosleep=yes
+         ac_has_sched_yield=yes
+     esac
+ 
+   elif test x"$enable_libstdcxx_time" != x"no"; then
+diff --git a/libstdc++-v3/configure b/libstdc++-v3/configure
+index 002be9de453d0b6b32e0b697249b8af95d054389..880e135ee34de5488665d9470f2c863455f4a22a 100755
+--- a/libstdc++-v3/configure
++++ b/libstdc++-v3/configure
+@@ -21572,12 +21572,17 @@ fi
+       solaris*)
+         ac_has_clock_monotonic=yes
+         ac_has_clock_realtime=yes
+         ac_has_nanosleep=yes
+         ac_has_sched_yield=yes
+         ;;
++      amigaos*)
++        # _GLIBCXX_USE_SCHED_YIELD only makes the headers call
++        # __gthread_yield(), which the AmigaOS thread models provide.
++        ac_has_sched_yield=yes
++        ;;
+       uclinux*)
+         ac_has_nanosleep=yes
+         ac_has_sched_yield=yes
+     esac
+ 
+   elif test x"$enable_libstdcxx_time" != x"no"; then
+-- 
+2.55.0
+

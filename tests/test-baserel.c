@@ -29,7 +29,7 @@ void write_to_global_bss(void)
 	bss[0] = 2271560481; /* 0x87654321; */
 }
 
-__attribute__((baserel_restore))
+__attribute__((baserel_restore, noinline))
 void write_to_global_bss_with_restore(void )
 {
 	bss[1] = 305419896; /* 0x12345678; */
@@ -50,8 +50,15 @@ void write_to_global_data_with_restore(void)
 
 /******************************************************************************/
 
-/* This simulates the data space that is usually allocated dynamically */
-__attribute__((force_no_baserel)) int all_data[100];
+/* Keep the simulated data space after the actual .bss.  Use the linked
+ * symbols to account for padding and the leading word in binutils 2.47. */
+__attribute__((force_no_baserel, section(".bss.test")))
+volatile int all_data[100];
+extern int linked_data[] asm("data") __attribute__((force_no_baserel));
+extern int linked_bss[] asm("bss") __attribute__((force_no_baserel));
+extern int _DATA_BASE_[] __attribute__((force_no_baserel));
+
+#define OFFSET(sym) (((unsigned)(sym) - (unsigned)_DATA_BASE_) / sizeof(int))
 
 /******************************************************************************/
 
@@ -65,20 +72,20 @@ void _start(void)
 
 	write_to_global_data();
 	write_to_global_data_with_restore();
+	asm volatile ("" : : : "memory");
 
-	/* That's part of the .data section. It is always first, regardless of how we
-	 * arrange the global data */
+	/* Read back the relocated .data and .bss independently of r2. */
 	puts(".data\n");
-	putuint(all_data[0]);
+	putuint(all_data[OFFSET(linked_data) + 0]);
 	putchar('\n');
-	putuint(all_data[1]);
+	putuint(all_data[OFFSET(linked_data) + 1]);
 	putchar('\n');
 
 	/* That's part of the .bss section */
 	puts(".bss\n");
-	putuint(all_data[10]);
+	putuint(all_data[OFFSET(linked_bss) + 0]);
 	putchar('\n');
-	putuint(all_data[11]);
+	putuint(all_data[OFFSET(linked_bss) + 1]);
 	putchar('\n');
 
 	while(1);
@@ -88,6 +95,6 @@ void _start(void)
 
 void __baserel_get_addr(void)
 {
-	int *d = all_data;
+	volatile int *d = all_data;
 	asm volatile ("mr 2, %0" : : "r"(d));
 }

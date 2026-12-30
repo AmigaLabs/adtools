@@ -1,0 +1,246 @@
+From 5eee806a5038d1b0f042443ab1ed3ef1db532b66 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 17:38:36 +0100
+Subject: [PATCH 4/6] AmigaOS 4: resolve STABS lines alongside DWARF startup
+ code
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Look up a missing line in STABS when DWARF or the symbol table gave
+us only a function name. Require the names to agree to avoid reporting
+a previous function’s last line for code without debug information.
+
+Keep the symbols of a matching STABS-only debug companion as well.
+Cover section-relative addresses and separate debug files in addr2line.
+
+Related to AmigaLabs/adtools#35.
+---
+ bfd/dwarf2.c                                  | 57 ++++++++++++++++++-
+ .../binutils-all/addr2line-amigaos.s          | 28 +++++++++
+ binutils/testsuite/binutils-all/addr2line.exp | 31 ++++++++++
+ 3 files changed, 113 insertions(+), 3 deletions(-)
+ create mode 100644 binutils/testsuite/binutils-all/addr2line-amigaos.s
+
+diff --git a/bfd/dwarf2.c b/bfd/dwarf2.c
+index 4c88add7bc72f05f99dd98f85fa97ee8955113c8..eb8fae54210d6068332d82f0ef11ce2d73570a38 100644
+--- a/bfd/dwarf2.c
++++ b/bfd/dwarf2.c
+@@ -332,12 +332,15 @@ struct dwarf2_debug
+ #define STASH_INFO_HASH_OFF	   0
+ #define STASH_INFO_HASH_ON	   1
+ #define STASH_INFO_HASH_DISABLED   2
+ 
+   /* True if we opened bfd_ptr.  */
+   bool close_on_cleanup;
++
++  /* A separate AmigaOS 4 debug file containing only STABS.  */
++  bool stabs_only;
+ };
+ 
+ struct arange
+ {
+   struct arange *next;
+   bfd_vma low;
+@@ -5387,12 +5390,21 @@ section_vma_same (const bfd *abfd, const struct dwarf2_debug *stash)
+       if (vma != stash->sec_vma[i])
+ 	return false;
+     }
+   return true;
+ }
+ 
++/* AmigaOS 4 applications can still use STABS with DWARF startup code.  */
++static bool
++amigaos_stabs (bfd *abfd)
++{
++  return (abfd != NULL && bfd_get_flavour (abfd) == bfd_target_elf_flavour
++	  && get_elf_backend_data (abfd)->target_os == is_amigaos
++	  && bfd_get_section_by_name (abfd, ".stab") != NULL);
++}
++
+ /* Read debug information from DEBUG_BFD when DEBUG_BFD is specified.
+    If DEBUG_BFD is not specified, we read debug information from ABFD
+    or its gnu_debuglink. The results will be stored in PINFO.
+    The function returns TRUE iff debug information is ready.  */
+ 
+ bool
+@@ -5481,25 +5493,30 @@ _bfd_dwarf2_slurp_debug_info (bfd *abfd, bfd *debug_bfd,
+ 	/* FIXME: Should we report our failure to follow the debuglink ?  */
+ 	return false;
+ 
+       /* Set BFD_DECOMPRESS to decompress debug sections.  */
+       debug_bfd->flags |= BFD_DECOMPRESS;
+       if (!bfd_check_format (debug_bfd, bfd_object)
+-	  || (msec = find_debug_info (debug_bfd,
+-				      debug_sections, NULL)) == NULL
++	  || ((msec = find_debug_info (debug_bfd,
++				       debug_sections, NULL)) == NULL
++	      && !(debug_bfd->xvec == abfd->xvec
++		   && amigaos_stabs (debug_bfd)))
+ 	  || !bfd_generic_link_read_symbols (debug_bfd))
+ 	{
+ 	  bfd_close (debug_bfd);
+ 	  return false;
+ 	}
+ 
+       symbols = bfd_get_outsymbols (debug_bfd);
+       stash->f.syms = symbols;
+       stash->close_on_cleanup = true;
++      stash->stabs_only = msec == NULL;
+     }
+   stash->f.bfd_ptr = debug_bfd;
++  if (stash->stabs_only)
++    return false;
+ 
+   if (do_place
+       && !place_sections (abfd, stash))
+     return false;
+ 
+   /* There can be more than one DWARF2 info section in a BFD these
+@@ -5814,13 +5831,19 @@ _bfd_dwarf2_find_nearest_line_with_alt
+   if (discriminator_ptr)
+     *discriminator_ptr = 0;
+ 
+   if (! _bfd_dwarf2_slurp_debug_info (abfd, NULL, debug_sections,
+ 				      symbols, pinfo,
+ 				      (abfd->flags & (EXEC_P | DYNAMIC)) == 0))
+-    return false;
++    {
++      /* A STABS-only companion has symbols but no DWARF units.  */
++      stash = (struct dwarf2_debug *) *pinfo;
++      if (stash && stash->stabs_only && !symbol && functionname_ptr)
++	goto done;
++      return false;
++    }
+ 
+   stash = (struct dwarf2_debug *) *pinfo;
+ 
+   if (stash->alt.bfd_ptr == NULL && alt_filename != NULL)
+     {
+       bfd *alt_bfd = bfd_openr (alt_filename, NULL);
+@@ -6054,12 +6077,40 @@ _bfd_dwarf2_find_nearest_line_with_alt
+ 	  /* Even if we didn't find a linkage name, say that we have
+ 	     to stop a repeated search of symbols.  */
+ 	  function->is_linkage = true;
+ 	}
+     }
+ 
++  /* A function name without a line can come from either DWARF or
++     the symbol table.  Try STABS before returning the partial result.  */
++  if (found && functionname_ptr && *functionname_ptr && !*linenumber_ptr
++      && bfd_get_flavour (abfd) == bfd_target_elf_flavour
++      && get_elf_backend_data (abfd)->target_os == is_amigaos)
++    {
++      asymbol **syms = symbols;
++      asection *sec = section;
++      const char *file, *name;
++      unsigned int line;
++      bool match;
++
++      /* Use the section and symbols of the separate debug file, if any.
++	 Do not borrow the preceding STABS function's last line for a
++	 different function with no debug information.  */
++      _bfd_dwarf2_stash_syms (stash, abfd, &sec, &syms);
++      if (amigaos_stabs (sec->owner)
++	  && _bfd_stab_section_find_nearest_line
++	     (sec->owner, syms, sec, offset, &match, &file, &name, &line,
++	      &elf_tdata (sec->owner)->line_info)
++	  && match && line && name && strcmp (name, *functionname_ptr) == 0)
++	{
++	  *filename_ptr = file;
++	  *linenumber_ptr = line;
++	  found = 1;
++	}
++    }
++
+   unset_sections (stash);
+ 
+   return found;
+ }
+ 
+ bool
+diff --git a/binutils/testsuite/binutils-all/addr2line-amigaos.s b/binutils/testsuite/binutils-all/addr2line-amigaos.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c07740db2bd5811c4dd19198e574e171dfad8e5
+--- /dev/null
++++ b/binutils/testsuite/binutils-all/addr2line-amigaos.s
+@@ -0,0 +1,28 @@
++	.text
++	.stabs "legacy.c",100,0,0,legacy
++	.stabs "legacy:F1",36,0,0,legacy
++	.globl legacy
++	.type legacy,@function
++legacy:
++	.stabn 68,0,21,0
++	nop
++	.stabn 68,0,22,4
++	blr
++	.size legacy,.-legacy
++.Lend:
++	.stabs "",36,0,0,.Lend-legacy
++	.stabs "",100,0,0,.Lend
++
++	.globl plain
++	.type plain,@function
++plain:
++	blr
++	.size plain,.-plain
++
++	.file 1 "recent.c"
++	.globl recent
++	.type recent,@function
++recent:
++	.loc 1 31
++	blr
++	.size recent,.-recent
+diff --git a/binutils/testsuite/binutils-all/addr2line.exp b/binutils/testsuite/binutils-all/addr2line.exp
+index cc3c851a15b24268001aa09fe743231c01b74f10..18dda868a6ee06ef8aa58229c582218b5ea842ae 100644
+--- a/binutils/testsuite/binutils-all/addr2line.exp
++++ b/binutils/testsuite/binutils-all/addr2line.exp
+@@ -23,12 +23,43 @@ set exe [exeext]
+ # MUSL uses the ELFv2 ABI for PowerPC, so the problem does not apply there.
+ if { [istarget powerpc64-*-*] && ![istarget powerpc64-*-musl] } {
+     set opts --synthetic
+     set dot {\.}
+ }
+ 
++# An AmigaOS 4 executable can mix old STABS objects with DWARF startup
++# code.  Do not attribute a neighbouring function to the last STABS line.
++if {[istarget "powerpc-*-amigaos*"]} {
++    set test "addr2line AmigaOS mixed STABS and DWARF"
++    if {![binutils_assemble $srcdir/$subdir/addr2line-amigaos.s tmpdir/mixed.o]} {
++	fail "$test (assemble)"
++    } else {
++	set got [binutils_run $ADDR2LINE "-sf -e tmpdir/mixed.o -j .text 0 4 8 c"]
++	if {[regexp {^legacy\nlegacy\.c:21\nlegacy\nlegacy\.c:22\nplain\n\?\?:\?\nrecent\nrecent\.c:31$} [string trim $got]]} {
++	    pass $test
++	} else {
++	    fail $test
++	}
++
++	set test "addr2line AmigaOS STABS-only debug link"
++	set keep "--only-keep-debug -R .debug* tmpdir/mixed.o tmpdir/legacy.dbg"
++	set link "--strip-debug --add-gnu-debuglink=tmpdir/legacy.dbg"
++	if {[binutils_run $OBJCOPY $keep] != ""
++	    || [binutils_run $OBJCOPY "$link tmpdir/mixed.o tmpdir/linked.o"] != ""} {
++	    fail "$test (objcopy)"
++	} else {
++	    set got [binutils_run $ADDR2LINE "-sf -e tmpdir/linked.o -j .text 0 4 8"]
++	    if {[regexp {^legacy\nlegacy\.c:21\nlegacy\nlegacy\.c:22\nplain\n\?\?:\?$} [string trim $got]]} {
++		pass $test
++	    } else {
++		fail $test
++	    }
++	}
++    }
++}
++
+ if { [target_compile $srcdir/$subdir/testprog.c tmpdir/testprog executable debug] != "" } {
+     verbose "Unable to compile test file."
+     untested "$testname"
+     return
+ }
+ 
+-- 
+2.55.0
+

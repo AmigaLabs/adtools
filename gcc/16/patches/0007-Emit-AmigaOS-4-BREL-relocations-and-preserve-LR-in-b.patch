@@ -1,0 +1,194 @@
+From de2cbffb7069abeebaab742a3fd8026a04ea87dd Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 14:10:58 +0100
+Subject: [PATCH 07/25] Emit AmigaOS 4 BREL relocations and preserve LR in
+ baserel_restore functions
+
+Adapt the AmigaPorts rs6000 address patterns to the adtools backend. The old UNSPEC_TOCREL crashed at -O0 and optimized loads and stores could use absolute addresses. Keep the link register save in the prologue since the call to __baserel_get_addr is invisible to separate shrink wrapping.
+---
+ gcc/config/rs6000/rs6000-logue.cc |  5 +++++
+ gcc/config/rs6000/rs6000.cc       | 20 +++++++++++++++++
+ gcc/config/rs6000/rs6000.h        |  7 ++++++
+ gcc/config/rs6000/rs6000.md       | 36 ++++++++++++++++---------------
+ 4 files changed, 51 insertions(+), 17 deletions(-)
+
+diff --git a/gcc/config/rs6000/rs6000-logue.cc b/gcc/config/rs6000/rs6000-logue.cc
+index 499362933ce24d40c48b7b6be51cf0aa4ffd4df9..d47aaa83a47cbd0217d91f56ffaeb6f636d30673 100644
+--- a/gcc/config/rs6000/rs6000-logue.cc
++++ b/gcc/config/rs6000/rs6000-logue.cc
+@@ -2698,12 +2698,17 @@ rs6000_get_separate_components (void)
+ 	}
+     }
+ 
+   /* Optimize LR save and restore if we can.  This is component 0.  Any
+      out-of-line register save/restore routines need LR.  */
+   if (info->lr_save_p
++#ifdef TARGET_AMIGAOS
++      /* The prologue emits a call to __baserel_get_addr outside the RTL
++	 stream.  Keep the LR save ahead of that call even in leaf functions.  */
++      && !info->baserel_save_p
++#endif
+       && !(flag_pic && (DEFAULT_ABI == ABI_V4 || DEFAULT_ABI == ABI_DARWIN))
+       && (info->savres_strategy & SAVE_INLINE_GPRS)
+       && (info->savres_strategy & REST_INLINE_GPRS)
+       && (info->savres_strategy & SAVE_INLINE_FPRS)
+       && (info->savres_strategy & REST_INLINE_FPRS)
+       && (info->savres_strategy & SAVE_INLINE_VRS)
+diff --git a/gcc/config/rs6000/rs6000.cc b/gcc/config/rs6000/rs6000.cc
+index 1111fd684296f609de631fd925819bd1d8390d58..c9f3c766d74683d0b9d21f1cb3f9f68ba7c55fed 100644
+--- a/gcc/config/rs6000/rs6000.cc
++++ b/gcc/config/rs6000/rs6000.cc
+@@ -11139,12 +11139,18 @@ rs6000_emit_move (rtx dest, rtx source, machine_mode mode)
+ 	  tmp = gen_rtx_PLUS (mode, tmp, addend);
+ 	  tmp = force_operand (tmp, operands[0]);
+ 	}
+       operands[1] = tmp;
+     }
+ 
++#ifdef TARGET_BASEREL
++  /* Writable data addresses also occur as move sources.  */
++  if (AMIGAOS_BASEREL_OPERAND_P (operands[1]))
++    operands[1] = amigaos_legitimize_baserel_address (operands[1]);
++#endif
++
+   /* 128-bit constant floating-point values on Darwin should really be loaded
+      as two parts.  However, this premature splitting is a problem when DFmode
+      values can go into Altivec registers.  */
+   if (TARGET_MACHO && CONST_DOUBLE_P (operands[1]) && FLOAT128_IBM_P (mode)
+       && !reg_addr[DFmode].scalar_in_vmx_p)
+     {
+@@ -11405,12 +11411,21 @@ rs6000_emit_move (rtx dest, rtx source, machine_mode mode)
+ 	      emit_insn (gen_macho_high (Pmode, target, operands[1]));
+ 	      emit_insn (gen_macho_low (Pmode, operands[0],
+ 					target, operands[1]));
+ 	      return;
+ 	    }
+ 
++#ifdef TARGET_BASEREL
++	  if (AMIGAOS_BASEREL_OPERAND_P (operands[1]))
++	    {
++	      emit_insn (gen_elf_base_high (target, gen_rtx_REG (Pmode, 2),
++					    operands[1]));
++	      emit_insn (gen_elf_base_low (operands[0], target, operands[1]));
++	      return;
++	    }
++#endif
+ 	  emit_insn (gen_elf_high (target, operands[1]));
+ 	  emit_insn (gen_elf_low (operands[0], target, operands[1]));
+ 	  return;
+ 	}
+ 
+       /* If this is a SYMBOL_REF that refers to a constant pool entry,
+@@ -14945,12 +14960,17 @@ print_operand_address (FILE *file, rtx x)
+ #endif
+ #if TARGET_ELF
+   else if (GET_CODE (x) == LO_SUM && REG_P (XEXP (x, 0))
+ 	   && CONSTANT_P (XEXP (x, 1)))
+     {
+       output_addr_const (file, XEXP (x, 1));
++#ifdef TARGET_BASEREL
++      if (AMIGAOS_BASEREL_OPERAND_P (x))
++	fprintf (file, "@brel@l(%s)", reg_names[ REGNO (XEXP (x, 0)) ]);
++      else
++#endif
+       fprintf (file, "@l(%s)", reg_names[ REGNO (XEXP (x, 0)) ]);
+     }
+ #endif
+   else if (toc_relative_expr_p (x, false, &tocrel_base_oac, &tocrel_offset_oac))
+     {
+       /* This hack along with a corresponding hack in
+diff --git a/gcc/config/rs6000/rs6000.h b/gcc/config/rs6000/rs6000.h
+index d33cb6b7e4f912920a3352f6a0234471a70ed848..26843ce335a7e79596972ef80346853a214663a5 100644
+--- a/gcc/config/rs6000/rs6000.h
++++ b/gcc/config/rs6000/rs6000.h
+@@ -596,12 +596,19 @@ extern unsigned char rs6000_recip_bits[];
+   targetm.target_option.pragma_parse = rs6000_pragma_target_parse; \
+   targetm.resolve_overloaded_builtin = altivec_resolve_overloaded_builtin; \
+   rs6000_target_modify_macros_ptr = rs6000_target_modify_macros; \
+ } while (0)
+ 
+ /* Target #defines.  */
++/* Writable AmigaOS data uses r2 and @brel relocations.  */
++#ifdef TARGET_BASEREL
++#define AMIGAOS_BASEREL_OPERAND_P(X) (TARGET_BASEREL && amigaos_baserel_operand (X))
++#else
++#define AMIGAOS_BASEREL_OPERAND_P(X) 0
++#endif
++
+ #define TARGET_CPU_CPP_BUILTINS() \
+   rs6000_cpu_cpp_builtins (pfile)
+ 
+ /* This is used by rs6000_cpu_cpp_builtins to indicate the byte order
+    we're compiling for.  Some configurations may need to override it.  */
+ #define RS6000_CPU_CPP_ENDIAN_BUILTINS()	\
+diff --git a/gcc/config/rs6000/rs6000.md b/gcc/config/rs6000/rs6000.md
+index 42290fe9b5e9bd098c6c8fe04a93765458b7c46f..9844bdeb3129b00e3d3746c0e2011e3124f2dac9 100644
+--- a/gcc/config/rs6000/rs6000.md
++++ b/gcc/config/rs6000/rs6000.md
+@@ -11352,12 +11352,29 @@
+     && legitimate_constant_pool_address_p (operands[1], QImode, false)"
+    "la %0,%a1"
+    "&& TARGET_CMODEL != CMODEL_SMALL && reload_completed"
+   [(set (match_dup 0) (high:P (match_dup 1)))
+    (set (match_dup 0) (lo_sum:P (match_dup 0) (match_dup 1)))])
+ 
++;; Writable data relative to the ABI base register.  These have to come
++;; before elf_high/elf_low, as elf_base_low and elf_low have the same
++;; shape and elf_base_low has the narrower condition.
++(define_insn "elf_base_high"
++  [(set (match_operand:SI 0 "gpc_reg_operand" "=b")
++	(plus:SI (match_operand:SI 1 "gpc_reg_operand" "b")
++		 (high:SI (match_operand 2 "" ""))))]
++  "TARGET_ELF && !TARGET_64BIT && AMIGAOS_BASEREL_OPERAND_P (operands[2])"
++  "addis %0,%1,%2@brel@ha")
++
++(define_insn "elf_base_low"
++  [(set (match_operand:SI 0 "gpc_reg_operand" "=r")
++	(lo_sum:SI (match_operand:SI 1 "gpc_reg_operand" "b")
++		   (match_operand 2 "" "")))]
++  "TARGET_ELF && !TARGET_64BIT && AMIGAOS_BASEREL_OPERAND_P (operands[2])"
++  "la %0,%2@brel@l(%1)")
++
+ ;; Elf specific ways of loading addresses for non-PIC code.
+ ;; The output of this could be r0, but we make a very strong
+ ;; preference for a base register because it will usually
+ ;; be needed there.
+ (define_insn "elf_high"
+   [(set (match_operand:SI 0 "gpc_reg_operand" "=b*r")
+@@ -11366,31 +11383,16 @@
+   "lis %0,%1@ha")
+ 
+ (define_insn "elf_low"
+   [(set (match_operand:SI 0 "gpc_reg_operand" "=r")
+ 	(lo_sum:SI (match_operand:SI 1 "gpc_reg_operand" "b")
+ 		   (match_operand 2 "" "")))]
+-   "TARGET_ELF && !TARGET_64BIT && (!flag_pic || TARGET_BASEREL)"
++   "TARGET_ELF && !TARGET_64BIT && !flag_pic
++    && !AMIGAOS_BASEREL_OPERAND_P (operands[2])"
+    "la %0,%2@l(%1)")
+ 
+-(define_insn "elf_base_high"
+-  [(set (match_operand:SI 0 "gpc_reg_operand" "=b*r")
+-	(high:SI (unspec:SI [(match_operand:SI 1 "gpc_reg_operand" "b")
+-			     (match_operand 2 "" "")]
+-			    UNSPEC_TOCREL)))]
+-  "TARGET_ELF && !TARGET_64BIT && TARGET_BASEREL"
+-  "addis %0,%1,%2@ha")
+-
+-(define_insn "elf_base_low"
+-  [(set (match_operand:SI 0 "gpc_reg_operand" "=r")
+-	(lo_sum:SI (match_operand:SI 1 "gpc_reg_operand" "b")
+-		   (unspec:SI [(match_operand 2 "" "")]
+-			      UNSPEC_TOCREL)))]
+-  "TARGET_ELF && !TARGET_64BIT && TARGET_BASEREL"
+-  "la %0,%2@l(%1)")
+-
+ (define_insn "*pltseq_tocsave_<mode>"
+   [(set (match_operand:P 0 "memory_operand" "=m")
+ 	(unspec:P [(match_operand:P 1 "gpc_reg_operand" "b")
+ 		   (match_operand:P 2 "symbol_ref_operand" "s")
+ 		   (match_operand:P 3 "" "")]
+ 		  UNSPEC_PLTSEQ))]
+-- 
+2.55.0
+

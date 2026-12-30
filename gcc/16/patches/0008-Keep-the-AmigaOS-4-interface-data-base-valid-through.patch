@@ -1,0 +1,142 @@
+From 8df7d066cdee63c2223ecdd9635adae818082a96 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 14:20:54 +0100
+Subject: [PATCH 08/25] Keep the AmigaOS 4 interface data base valid throughout
+ callbacks
+
+AmigaLabs/adtools #14 reads r2 before the implicit restore at -O2. Protect r2/r3 during shrink wrapping, keep the prologue together, and avoid inlining, splitting or tail calls that discard the interface context.
+---
+ gcc/config/rs6000/rs6000-logue.cc | 22 ++++++++++++++++-----
+ gcc/config/rs6000/rs6000.cc       | 32 +++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/gcc/config/rs6000/rs6000-logue.cc b/gcc/config/rs6000/rs6000-logue.cc
+index d47aaa83a47cbd0217d91f56ffaeb6f636d30673..4ae40128b58d179e4dbb26336a538bb1ee2e2316 100644
+--- a/gcc/config/rs6000/rs6000-logue.cc
++++ b/gcc/config/rs6000/rs6000-logue.cc
+@@ -1182,12 +1182,21 @@ rs6000_function_ok_for_sibcall (tree decl, tree exp)
+ 
+   if (decl)
+     fntype = TREE_TYPE (decl);
+   else
+     fntype = TREE_TYPE (TREE_TYPE (CALL_EXPR_FN (exp)));
+ 
++#ifdef TARGET_AMIGAOS
++  /* A sibling call would restore the caller's r2 before the callee
++     has finished using the interface's data segment.  */
++  if (TARGET_BASEREL && current_function_decl
++      && lookup_attribute ("baserel_restore",
++			   TYPE_ATTRIBUTES (TREE_TYPE (current_function_decl))))
++    return false;
++#endif
++
+   /* We can't do it if the called function has more vector parameters
+      than the current function; there's nowhere to put the VRsave code.  */
+   if (TARGET_ALTIVEC_ABI
+       && TARGET_ALTIVEC_VRSAVE
+       && !(decl && decl == current_function_decl))
+     {
+@@ -2631,12 +2640,20 @@ rs6000_global_entry_point_prologue_needed_p (void)
+ /* Implement TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS.  */
+ sbitmap
+ rs6000_get_separate_components (void)
+ {
+   rs6000_stack_t *info = rs6000_stack_info ();
+ 
++#ifdef TARGET_AMIGAOS
++  /* __baserel_get_addr is emitted at the end of the prologue, outside
++     RTL.  Splitting the saves can drop the LR save for a leaf or move
++     the call past the first use of r2 on a conditional path.  */
++  if (info->baserel_save_p)
++    return NULL;
++#endif
++
+   if (WORLD_SAVE_P (info))
+     return NULL;
+ 
+   gcc_assert (!(info->savres_strategy & SAVE_MULTIPLE)
+ 	      && !(info->savres_strategy & REST_MULTIPLE));
+ 
+@@ -2698,17 +2715,12 @@ rs6000_get_separate_components (void)
+ 	}
+     }
+ 
+   /* Optimize LR save and restore if we can.  This is component 0.  Any
+      out-of-line register save/restore routines need LR.  */
+   if (info->lr_save_p
+-#ifdef TARGET_AMIGAOS
+-      /* The prologue emits a call to __baserel_get_addr outside the RTL
+-	 stream.  Keep the LR save ahead of that call even in leaf functions.  */
+-      && !info->baserel_save_p
+-#endif
+       && !(flag_pic && (DEFAULT_ABI == ABI_V4 || DEFAULT_ABI == ABI_DARWIN))
+       && (info->savres_strategy & SAVE_INLINE_GPRS)
+       && (info->savres_strategy & REST_INLINE_GPRS)
+       && (info->savres_strategy & SAVE_INLINE_FPRS)
+       && (info->savres_strategy & REST_INLINE_FPRS)
+       && (info->savres_strategy & SAVE_INLINE_VRS)
+diff --git a/gcc/config/rs6000/rs6000.cc b/gcc/config/rs6000/rs6000.cc
+index c9f3c766d74683d0b9d21f1cb3f9f68ba7c55fed..8a5a689841907cf0031addd106f574acbcedbeaf 100644
+--- a/gcc/config/rs6000/rs6000.cc
++++ b/gcc/config/rs6000/rs6000.cc
+@@ -1295,12 +1295,35 @@ static const scoped_attribute_specs *const rs6000_attribute_table[] =
+ 
+ #ifndef TARGET_PROFILE_KERNEL
+ #define TARGET_PROFILE_KERNEL 0
+ #endif
+ 
+ /* Initialize the GCC target structure.  */
++#ifdef TARGET_AMIGAOS
++/* A baserel_restore entry point must run its own prologue with the
++   original interface argument in r3.  Inlining omits that prologue,
++   and a split or specialized clone can lose the argument.  */
++static void
++amigaos_insert_attributes (tree decl, tree *attrs)
++{
++  if (TARGET_BASEREL && TREE_CODE (decl) == FUNCTION_DECL
++      && (lookup_attribute ("baserel_restore", *attrs)
++	  || lookup_attribute ("baserel_restore",
++			       TYPE_ATTRIBUTES (TREE_TYPE (decl)))))
++    {
++      if (!lookup_attribute ("noinline", *attrs))
++	*attrs = tree_cons (get_identifier ("noinline"), NULL_TREE, *attrs);
++      if (!lookup_attribute ("noclone", *attrs))
++	*attrs = tree_cons (get_identifier ("noclone"), NULL_TREE, *attrs);
++    }
++}
++
++#undef TARGET_INSERT_ATTRIBUTES
++#define TARGET_INSERT_ATTRIBUTES amigaos_insert_attributes
++#endif
++
+ #undef TARGET_ATTRIBUTE_TABLE
+ #define TARGET_ATTRIBUTE_TABLE rs6000_attribute_table
+ #undef TARGET_SET_DEFAULT_TYPE_ATTRIBUTES
+ #define TARGET_SET_DEFAULT_TYPE_ATTRIBUTES rs6000_set_default_type_attributes
+ #undef TARGET_ATTRIBUTE_TAKES_IDENTIFIER_P
+ #define TARGET_ATTRIBUTE_TAKES_IDENTIFIER_P rs6000_attribute_takes_identifier_p
+@@ -27363,12 +27386,21 @@ rs6000_set_up_by_prologue (struct hard_reg_set_container *set)
+     add_to_hard_reg_set (&set->set, Pmode, 12);
+ 
+   /* Make sure the hard reg set doesn't include r2, which was possibly added
+      via PIC_OFFSET_TABLE_REGNUM.  */
+   if (TARGET_TOC)
+     remove_from_hard_reg_set (&set->set, Pmode, TOC_REGNUM);
++#ifdef TARGET_AMIGAOS
++  /* __baserel_get_addr uses the incoming interface in r3 to set up r2.
++     Keep shrink wrapping from moving the prologue past either use.  */
++  if (TARGET_BASEREL && rs6000_stack_info ()->baserel_save_p)
++    {
++      add_to_hard_reg_set (&set->set, Pmode, 2);
++      add_to_hard_reg_set (&set->set, Pmode, 3);
++    }
++#endif
+ }
+ 
+ 
+ /* Helper function for rs6000_split_logical to emit a logical instruction after
+    spliting the operation to single GPR registers.
+ 
+-- 
+2.55.0
+

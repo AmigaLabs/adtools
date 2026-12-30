@@ -1,0 +1,188 @@
+From 6fa0b640edf7acf48df2021f5d2b42221a7123b9 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 16:31:48 +0100
+Subject: [PATCH 2/6] AmigaOS 4: keep strip imports local to the current input
+
+The command-line keep table spans all inputs. Adding names owned by
+an input BFD could crash strip on the next file or preserve unrelated
+definitions with the same name. Test for imports directly when keeping
+symbols and relocations. Exercise both cases with two objects and -K.
+
+Reported by https://github.com/derfsss in AmigaLabs/adtools#74.
+---
+ binutils/objcopy.c                            | 29 ++++++++++---------
+ binutils/testsuite/binutils-all/objcopy.exp   | 24 +++++++++++++++
+ .../testsuite/binutils-all/strip-import.s     | 10 +++++++
+ 3 files changed, 50 insertions(+), 13 deletions(-)
+ create mode 100644 binutils/testsuite/binutils-all/strip-import.s
+
+diff --git a/binutils/objcopy.c b/binutils/objcopy.c
+index 9e3fa1c06f08ce4d99243c3f884d27c17fbf4149..4326810dbc04d1ef7d6667be9e30beb305507212 100644
+--- a/binutils/objcopy.c
++++ b/binutils/objcopy.c
+@@ -1607,14 +1607,22 @@ is_amigaos_elf (bfd *abfd)
+    an executable even after strip --strip-all: the entry point
+    _start, the __amigaos4__ and __amigappc__ markers that identify
+    the file (there is no official OS/ABI value for AmigaOS), and
+    _SDA_BASE_ for the small data model.  */
+ 
+ static bool
+-is_amigaos_keep_symbol (const char *name)
++is_amigaos_keep_symbol (const asymbol *sym)
+ {
++  const char *name = bfd_asymbol_name (sym);
++
++  /* The loader resolves imports at run time.  Keep them and their
++     relocations local to this input.  The command-line keep table
++     outlives the BFD that owns the symbol names.  */
++  if (strip_symbols == STRIP_ALL && bfd_is_und_section (sym->section))
++    return true;
++
+   return (strcmp (name, "_start") == 0
+ 	  || strcmp (name, "__amigaos4__") == 0
+ 	  || strcmp (name, "__amigappc__") == 0
+ 	  || strcmp (name, "_SDA_BASE_") == 0);
+ }
+ 
+@@ -1641,18 +1649,12 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+       bool undefined;
+       bool rem_leading_char;
+       bool add_leading_char;
+ 
+       undefined = bfd_is_und_section (bfd_asymbol_section (sym));
+ 
+-      /* AmigaOS 4 executables are relocated at load time, so with
+-	 --strip-all keep the undefined symbols that relocations
+-	 refer to.  */
+-      if (aos4_elf && strip_symbols == STRIP_ALL && undefined)
+-	add_specific_symbol (name, keep_specific_htab);
+-
+       if (add_sym_list)
+ 	{
+ 	  struct addsym_node *ptr;
+ 
+ 	  if (need_sym_before (&ptr, name))
+ 	    to[dst_count++] = create_new_symbol (ptr, obfd);
+@@ -1734,13 +1736,13 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+ 	  name = n;
+ 	}
+ 
+       if (strip_symbols == STRIP_ALL)
+ 	/* Never strip everything on AmigaOS 4, the OS needs a few
+ 	   global symbols, see is_amigaos_keep_symbol.  */
+-	keep = aos4_elf && is_amigaos_keep_symbol (name);
++	keep = aos4_elf && is_amigaos_keep_symbol (sym);
+       else if ((flags & BSF_KEEP) != 0		/* Used in relocation.  */
+ 	       || ((flags & BSF_SECTION_SYM) != 0
+ 		   && (bfd_asymbol_section (sym)->symbol->flags
+ 		       & BSF_KEEP) != 0))
+ 	{
+ 	  keep = true;
+@@ -1793,23 +1795,23 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+ 	  && is_specified_symbol (name, strip_unneeded_htab))
+ 	keep = false;
+ 
+       if (!keep
+ 	  && ((keep_file_symbols && (flags & BSF_FILE))
+ 	      || is_specified_symbol (name, keep_specific_htab)
+-	      || (aos4_elf && is_amigaos_keep_symbol (name))))
++	      || (aos4_elf && is_amigaos_keep_symbol (sym))))
+ 	keep = true;
+ 
+       if (keep && is_strip_section (abfd, bfd_asymbol_section (sym)))
+ 	{
+ 	  /* On AmigaOS 4, if the symbol refers to a stripped section, we
+ 	     still want to keep it, e.g., _SDA_BASE_.  FIXME: The section
+ 	     to which the symbol refers must be adjusted as well.  */
+ 	  if (!(aos4_elf
+ 		&& (is_specified_symbol (name, keep_specific_htab)
+-		    || is_amigaos_keep_symbol (name))))
++		    || is_amigaos_keep_symbol (sym))))
+ 	    keep = false;
+ 	}
+ 
+       if (keep)
+ 	{
+ 	  if (!undefined
+@@ -4684,17 +4686,18 @@ copy_relocations_in_section (bfd *ibfd, sec_ptr isection, bfd *obfd)
+ 	  for (w_relpp = relpp, i = 0; i < relcount; i++)
+ 	    /* PR 17512: file: 9e907e0c.  */
+ 	    if (relpp[i]->sym_ptr_ptr
+ 		/* PR 20096 */
+ 		&& *relpp[i]->sym_ptr_ptr)
+ 	      {
+-		const char *name = bfd_asymbol_name (*relpp[i]->sym_ptr_ptr);
+-		asection *sec = (*relpp[i]->sym_ptr_ptr)->section;
++		asymbol *sym = *relpp[i]->sym_ptr_ptr;
++		const char *name = bfd_asymbol_name (sym);
++		asection *sec = sym->section;
+ 
+ 		if (is_specified_symbol (name, keep_specific_htab)
+-		    || (aos4_elf && is_amigaos_keep_symbol (name)))
++		    || (aos4_elf && is_amigaos_keep_symbol (sym)))
+ 		  *w_relpp++ = relpp[i];
+ 		/* Never strip the relocations of an AmigaOS 4 file, but
+ 		   make them refer to the section symbol instead of the
+ 		   symbol that goes away.  PC-relative relocations within
+ 		   the same section can be dropped on request.  */
+ 		else if (aos4_elf
+diff --git a/binutils/testsuite/binutils-all/objcopy.exp b/binutils/testsuite/binutils-all/objcopy.exp
+index 25e2a4409678560f227ad9688a93c95e826db1fe..869fc2b3d909fffdf2efc49dde19c9f98f5ea3b3 100644
+--- a/binutils/testsuite/binutils-all/objcopy.exp
++++ b/binutils/testsuite/binutils-all/objcopy.exp
+@@ -661,12 +661,36 @@ proc strip_test_with_saving_a_symbol { } {
+ 
+     pass $test
+ }
+ 
+ strip_test_with_saving_a_symbol
+ 
++# An import in one file must not act like -K for the next file.
++if {([istarget "powerpc-*-amigaos*"])
++    && ![is_remote host]} {
++    set test "strip keeps imports local to each input"
++    set asmfile $srcdir/$subdir/strip-import.s
++    set first tmpdir/strip-import.o
++    set second tmpdir/strip-definition.o
++    if {![binutils_assemble $asmfile $first]
++	|| ![binutils_assemble_flags $asmfile $second "--defsym provider=1"]} {
++	untested $test
++    } elseif {[binutils_run $STRIP "$STRIPFLAGS -K retained $first $second"] ne ""} {
++	fail $test
++    } else {
++	set imports [binutils_run $NM "$NMFLAGS $first"]
++	set defs [binutils_run $NM "$NMFLAGS $second"]
++	if {[regexp {U imported} $imports]
++	    && [regexp {D retained} $defs] && ![regexp {imported} $defs]} {
++	    pass $test
++	} else {
++	    fail $test
++	}
++    }
++}
++
+ # Test stripping an archive.
+ 
+ proc strip_test_archive { } {
+     global AR
+     global CC
+     global STRIP
+diff --git a/binutils/testsuite/binutils-all/strip-import.s b/binutils/testsuite/binutils-all/strip-import.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6119b26621c5217e05fb9100486099e0361d3f0
+--- /dev/null
++++ b/binutils/testsuite/binutils-all/strip-import.s
+@@ -0,0 +1,10 @@
++	.data
++	.globl retained
++retained:
++	.ifdef provider
++	.globl imported
++imported:
++	.long 1
++	.else
++	.long imported
++	.endif
+-- 
+2.55.0
+

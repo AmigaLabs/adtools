@@ -1,0 +1,71 @@
+From cd249519807f86fc7cde0a48891ce9412551dcc4 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 16:32:50 +0100
+Subject: [PATCH 14/25] AmigaOS 4: reject a native thread joining itself
+
+Return EDEADLK instead of waiting for the caller to finish. Protect
+the registry lookup and publish completion with release/acquire so a
+joiner can read the result. Check completion before comparing process
+addresses because the OS can reuse a finished task address.
+
+Covers the self-join case reported by https://github.com/derfsss in
+AmigaLabs/adtools#75. Process shutdown with live workers is separate.
+---
+ libgcc/gthr-amigaos-native.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index f938d5173c7487076b10d4c82b3afd800127ad43..daafe2fc023224cc01ee5627a8c7339c454c22f9 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -685,13 +685,14 @@ static int __gthread_entry(STRPTR args UNUSED, int32 length UNUSED, APTR execbas
+ 
+       iexec->ReleaseSemaphore (&ks->sem);
+     }
+ 
+   __gthread_close_timer (thr);
+ 
+-  thr->finished = 1;
++  /* Publish the result after the thread-specific destructors ran.  */
++  __atomic_store_n (&thr->finished, 1, __ATOMIC_RELEASE);
+   return 0;
+ }
+ 
+ int
+ __gthread_create (__gthread_t *thread, void *(*func) (void*), void *args)
+ {
+@@ -768,17 +769,29 @@ __gthread_join (__gthread_t thread, void **value_ptr)
+ {
+   threadentry_t *thr;
+ 
+   /* Initialize libs */
+   __gthread_once (&libs_once, init_libs);
+ 
+-  if (!(thr = find_threadentry_by_id (thread)))
++  if (!threadstore)
++    return ESRCH;
++
++  iexec->ObtainSemaphoreShared (&threadstore->sem);
++  thr = find_threadentry_by_id (thread);
++  iexec->ReleaseSemaphore (&threadstore->sem);
++  if (!thr)
+     return ESRCH;
+ 
++  /* A live task cannot wait for itself.  The address of a finished
++     process can already belong to a different task.  */
++  if (!__atomic_load_n (&thr->finished, __ATOMIC_ACQUIRE)
++      && thr->process == (struct Process *) iexec->FindTask (NULL))
++    return EDEADLK;
++
+   /* FIXME: This is very ugly, use SIGF_SINGLE */
+-  while (!thr->finished)
++  while (!__atomic_load_n (&thr->finished, __ATOMIC_ACQUIRE))
+     idos->Delay (1);
+ 
+   if (value_ptr)
+     *value_ptr = thr->result;
+   return 0;
+ }
+-- 
+2.55.0
+

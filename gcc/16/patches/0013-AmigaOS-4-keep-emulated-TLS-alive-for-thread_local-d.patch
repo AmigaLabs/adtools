@@ -1,0 +1,114 @@
+From 533042b788947f2381e55849027b18c1ccd00527 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 15:42:07 +0100
+Subject: [PATCH 13/25] AmigaOS 4: keep emulated TLS alive for thread_local
+ destructors
+
+The native and clib4 backends can run the emutls key destructor
+before libstdc++ runs the thread_local destructors. Keep the array
+available for the rest of that pass and reclaim it when revisited.
+If a destructor constructs another TLS object it also gets a pass.
+
+Adjust both allocations to include the private array header. Keep
+the existing layout and cleanup behavior on other targets.
+
+Related to AmigaLabs/adtools#22.
+---
+ libgcc/emutls.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/libgcc/emutls.c b/libgcc/emutls.c
+index befc3224b17edfa3c4702fe2feb88bc6a9e147b4..8f52a4f368a604104c0c1d1c271e833a5fcac4a2 100644
+--- a/libgcc/emutls.c
++++ b/libgcc/emutls.c
+@@ -44,12 +44,15 @@ struct __emutls_object
+   void *templ;
+ };
+ 
+ struct __emutls_array
+ {
+   pointer size;
++#ifdef __amigaos4__
++  pointer new_objects;
++#endif
+   void **data[];
+ };
+ 
+ /* EMUTLS_ATTR is provided to allow targets to build the emulated tls
+    routines as weak definitions, for example.
+    If there is no definition, fall back to the default.  */
+@@ -83,12 +86,26 @@ static void
+ emutls_destroy (void *ptr)
+ {
+   struct __emutls_array *arr = ptr;
+   pointer size = arr->size;
+   pointer i;
+ 
++#ifdef __amigaos4__
++  /* Both native gthreads and clib4 call key destructors in key order.
++     The emutls key is normally created before libstdc++ registers its
++     __cxa_thread_atexit key.  Keep the array accessible during that
++     first pass, including to destructors that access other TLS objects.
++     Both backends revisit keys with non-null values.  */
++  if (arr->new_objects)
++    {
++      arr->new_objects = 0;
++      if (__gthread_setspecific (emutls_key, arr) == 0)
++	return;
++    }
++#endif
++
+   for (i = 0; i < size; ++i)
+     {
+       if (arr->data[i])
+ 	free (arr->data[i][-1]);
+     }
+ 
+@@ -174,25 +191,25 @@ __emutls_get_address (struct __emutls_object *obj)
+     }
+ 
+   struct __emutls_array *arr = __gthread_getspecific (emutls_key);
+   if (__builtin_expect (arr == NULL, 0))
+     {
+       pointer size = offset + 32;
+-      arr = calloc (size + 1, sizeof (void *));
++      arr = calloc (size + sizeof (*arr) / sizeof (void *), sizeof (void *));
+       if (arr == NULL)
+ 	abort ();
+       arr->size = size;
+       __gthread_setspecific (emutls_key, (void *) arr);
+     }
+   else if (__builtin_expect (offset > arr->size, 0))
+     {
+       pointer orig_size = arr->size;
+       pointer size = orig_size * 2;
+       if (offset > size)
+ 	size = offset + 32;
+-      arr = realloc (arr, (size + 1) * sizeof (void *));
++      arr = realloc (arr, sizeof (*arr) + size * sizeof (void *));
+       if (arr == NULL)
+ 	abort ();
+       arr->size = size;
+       memset (arr->data + orig_size, 0,
+ 	      (size - orig_size) * sizeof (void *));
+       __gthread_setspecific (emutls_key, (void *) arr);
+@@ -200,12 +217,16 @@ __emutls_get_address (struct __emutls_object *obj)
+ 
+   void *ret = arr->data[offset - 1];
+   if (__builtin_expect (ret == NULL, 0))
+     {
+       ret = emutls_alloc (obj);
+       arr->data[offset - 1] = ret;
++#ifdef __amigaos4__
++      /* A destructor may itself construct another thread_local object.  */
++      arr->new_objects = 1;
++#endif
+     }
+   return ret;
+ #endif
+ }
+ 
+ EMUTLS_ATTR void
+-- 
+2.55.0
+

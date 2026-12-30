@@ -42,7 +42,7 @@ NATIVE_CONFIGURE_ARGUMENTS=				\
 				--disable-nls		\
 				--prefix=/gcc
 else
-ifneq ($(BINUTILS_VERSION),2.40)
+ifeq ($(filter 2.40 2.47,$(BINUTILS_VERSION)),)
 $(error Unexpected binutils version)
 else
 CROSS_CFLAGS=CFLAGS="					\
@@ -69,6 +69,11 @@ NATIVE_CONFIGURE_ARGUMENTS=				\
 				--disable-sim		\
 				--disable-nls		\
 				--prefix=/gcc
+ifeq ($(BINUTILS_VERSION),2.47)
+# GAS uses emulated TLS. Supply GCC's single-thread runtime for the native tools.
+NATIVE_LDFLAGS=LDFLAGS="-mcrt=clib4 -athread=single"
+NATIVE_CONFIGURE_ARGUMENTS+=--disable-readline
+endif
 endif
 endif
 ############################

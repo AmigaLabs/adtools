@@ -1,0 +1,225 @@
+From 906c287667391826eacf4e0d475353598a02da6d Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 13:47:37 +0100
+Subject: [PATCH 04/25] Carry forward the GCC 16 AmigaOS SDK and calling
+ convention fixes
+
+Port AmigaPorts/gcc changes 18cc3b416, 8aba3a404, f126a88fe, 0f8b30e1e and 4b8de23ff for linear arguments, Objective-C BOOL, relocatable SDKs and std::strtold. Include the small PIC and sanitizer diagnostics by Stefan Reinauer (480aaf991) and the Newlib strtold fix based on the earlier port by rjd.
+---
+ gcc/config/rs6000/amigaos.h           | 33 ++++++++++++++++++++++++++-
+ gcc/config/rs6000/rs6000-call.cc      | 11 +++++++++
+ gcc/ginclude/stdarg.h                 |  2 +-
+ libobjc/objc/objc.h                   |  5 ++++
+ libstdc++-v3/include/c_global/cstdlib |  8 +++----
+ libstdc++-v3/src/c++23/std-clib.cc.in |  2 ++
+ 6 files changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 802d22903609042c3aef95233eb2344ef135b368..2082236abbb57c3f590ecafa88e182655ebcd98d 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -174,14 +174,20 @@ ASM_OPT_ANY
+ #undef LOCAL_INCLUDE_DIR
+ 
+ #ifndef CROSS_DIRECTORY_STRUCTURE
+ #define BASE_GCC_SPEC "/GCC/"
+ #define BASE_SDK_SPEC "/SDK/"
+ #else
++/* A cross toolchain built with --with-sysroot=PREFIX/. carries its SDK
++   with it.  Use the driver's relocated sysroot for both search paths.  */
++#ifdef TARGET_SYSTEM_ROOT_RELOCATABLE
++#define BASE_GCC_SPEC "%R/"
++#else
+ #define BASE_GCC_SPEC EXEC_PREFIX
+-#define BASE_SDK_SPEC EXEC_PREFIX "ppc-amigaos/SDK/"
++#endif
++#define BASE_SDK_SPEC BASE_GCC_SPEC "ppc-amigaos/SDK/"
+ #endif
+ 
+ #define LIB_SUBDIR_TYPE_SPEC "\
+ %{mbaserel:/baserel; msdata|msdata=default|msdata=sysv:/small-data}\
+ %{msoft-float:/soft-float}"
+ 
+@@ -443,12 +449,37 @@ do                                   \
+ {                                    \
+   if (TARGET_ALTIVEC)                \
+   {                                  \
+     rs6000_altivec_abi = 1;          \
+     TARGET_ALTIVEC_VRSAVE = 1;       \
+   }                                  \
++  /* Executables keep only the relocations of their input objects   \
++     (-q), and the .got that -fpic code reads has none, so it can't \
++     be relocated when loaded.  -fPIC's .got2 has them.  sysv4.h's  \
++     -fPIC handling has already run, so repeat it here.  */         \
++  if (flag_pic == 1)                 \
++  {                                  \
++    flag_pic = 2;                    \
++    if (flag_pie)                    \
++      flag_pie = 2;                  \
++    rs6000_isa_flags |= OPTION_MASK_MINIMAL_TOC; \
++    TARGET_NO_FP_IN_TOC = 1;         \
++  }                                  \
++  /* There is no libasan, libhwasan, libtsan, liblsan or libubsan  \
++     for AmigaOS, so instead of failing at link time, reject the   \
++     sanitizers that call into one.  UBSan checks that trap need   \
++     no runtime and stay available.  The test is the one the       \
++     driver's %:sanitize() uses to add those libraries.  */          \
++  if ((flag_sanitize & (SANITIZE_USER_ADDRESS                      \
++			| SANITIZE_USER_HWADDRESS                  \
++			| SANITIZE_THREAD | SANITIZE_LEAK))        \
++      || (flag_sanitize & ~flag_sanitize_trap                      \
++	  & (SANITIZE_UNDEFINED | SANITIZE_UNDEFINED_NONDEFAULT)))    \
++    error ("%<-fsanitize%> needs a runtime library that does not "  \
++	   "exist on this target; only %<-fsanitize=undefined%> "    \
++	   "with %<-fsanitize-trap%> is supported");                \
+ } while(0)
+ 
+ #undef SUBTARGET_INIT_BUILTINS
+ #define SUBTARGET_INIT_BUILTINS \
+   amigaos_init_builtins ()
+ 
+diff --git a/gcc/config/rs6000/rs6000-call.cc b/gcc/config/rs6000/rs6000-call.cc
+index fc64f07dd4a5595e84319928ec6ccbd355bca4d5..421836d79bfb3bfadcdb211315675b59c0c44858 100644
+--- a/gcc/config/rs6000/rs6000-call.cc
++++ b/gcc/config/rs6000/rs6000-call.cc
+@@ -637,12 +637,23 @@ init_cumulative_args (CUMULATIVE_ARGS *cum, tree fntype,
+ 	fprintf (stderr, " longcall,");
+ 
+       fprintf (stderr, " proto = %d, nargs = %d\n",
+ 	       cum->prototype, cum->nargs_prototype);
+     }
+ 
++#ifdef CALL_LINEARVARARGS
++  /* With no named parameters there is no last named argument for
++     rs6000_function_arg_advance_1 to move past the argument registers.  */
++  if ((cum->call_cookie & CALL_LINEARVARARGS)
++      && cum->stdarg && cum->nargs_prototype == 0)
++    {
++      cum->sysv_gregno = GP_ARG_MAX_REG + 1;
++      cum->fregno = FP_ARG_V4_MAX_REG + 1;
++    }
++#endif
++
+ #ifdef HAVE_AS_GNU_ATTRIBUTE
+   if (TARGET_ELF && (TARGET_64BIT || DEFAULT_ABI == ABI_V4))
+     {
+       cum->escapes = call_ABI_of_interest (fndecl);
+       if (cum->escapes)
+ 	{
+diff --git a/gcc/ginclude/stdarg.h b/gcc/ginclude/stdarg.h
+index 636bef7667a07c1db85699c77151fe2b86bde9fd..7edbe40273f0c8fa39d97ddeb07fb304aa01bd19 100644
+--- a/gcc/ginclude/stdarg.h
++++ b/gcc/ginclude/stdarg.h
+@@ -58,13 +58,13 @@ typedef __builtin_va_list __gnuc_va_list;
+ #endif
+ #define __va_copy(d,s)	__builtin_va_copy(d,s)
+ 
+ #ifdef __amigaos4__
+ /* Linear vararg support for AmigaOS 4 */
+ #define va_startlinear(v,l)    __builtin_va_start(v,l)
+-#define va_getlinearva(v,t)    __builtin_getlinearva(&(v))
++#define va_getlinearva(v,t)    ((t)__builtin_getlinearva(v))
+ #endif /* __amigaos4__ */
+ 
+ /* Define va_list, if desired, from __gnuc_va_list. */
+ /* We deliberately do not define va_list when called from
+    stdio.h, because ANSI C says that stdio.h is not supposed to define
+    va_list.  stdio.h needs to have access to that data type,
+diff --git a/libobjc/objc/objc.h b/libobjc/objc/objc.h
+index b00b1c5d1bfa0e23530c3b7287b93e12cb2da894..01afb27533330e68b0c4bccf57cf1d099cc18927 100644
+--- a/libobjc/objc/objc.h
++++ b/libobjc/objc/objc.h
+@@ -48,14 +48,19 @@ extern "C" {
+ 
+    Compatibility note: the Apple/NeXT runtime defines a BOOL as a
+    'signed char'.  The GNU runtime uses an 'unsigned char'.
+ 
+    Important: this could change and we could switch to 'typedef bool
+    BOOL' in the future.  Do not depend on the type of BOOL.  */
++
++#ifdef __amigaos4__
++#include <exec/types.h>
++#else
+ #undef BOOL
+ typedef unsigned char  BOOL;
++#endif
+ 
+ #define YES   (BOOL)1
+ #define NO    (BOOL)0
+ 
+ /* The basic Objective-C types (SEL, Class, id) are defined as pointer
+    to opaque structures.  The details of the structures are private to
+diff --git a/libstdc++-v3/include/c_global/cstdlib b/libstdc++-v3/include/c_global/cstdlib
+index effea0ae1ab37ca2d522a1f62a8e35aeeff16e9d..9b0258f8dbf511cf6780dd64a4530531eb53b24d 100644
+--- a/libstdc++-v3/include/c_global/cstdlib
++++ b/libstdc++-v3/include/c_global/cstdlib
+@@ -198,14 +198,14 @@ _GLIBCXX_END_NAMESPACE_VERSION
+ #undef lldiv
+ #undef atoll
+ #undef strtoll
+ #undef strtoull
+ #undef strtof
+ 
+-/* clib2 and newlib do not provide an implementation of strtold */
+-#if !defined (__amigaos4__) || defined(__CLIB4__)
++// On AmigaOS 4, newlib and clib4 provide strtold but clib2 does not.
++#if !defined (__amigaos4__) || !defined (__CLIB2__)
+ #undef strtold
+ #endif
+ 
+ namespace __gnu_cxx _GLIBCXX_VISIBILITY(default)
+ {
+ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+@@ -243,13 +243,13 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+ #if !_GLIBCXX_USE_C99_LONG_LONG_DYNAMIC
+   using ::atoll;
+   using ::strtoll;
+   using ::strtoull;
+ #endif
+   using ::strtof;
+-#if !defined (__amigaos4__) || defined(__CLIB4__)
++#if !defined (__amigaos4__) || !defined (__CLIB2__)
+   using ::strtold;
+ #endif
+ 
+ _GLIBCXX_END_NAMESPACE_VERSION
+ } // namespace __gnu_cxx
+ 
+@@ -265,13 +265,13 @@ namespace std
+   using ::__gnu_cxx::lldiv;
+ #endif
+   using ::__gnu_cxx::atoll;
+   using ::__gnu_cxx::strtof;
+   using ::__gnu_cxx::strtoll;
+   using ::__gnu_cxx::strtoull;
+-#if !defined (__amigaos4__) || defined(__CLIB4__)
++#if !defined (__amigaos4__) || !defined (__CLIB2__)
+   using ::__gnu_cxx::strtold;
+ #endif
+ } // namespace std
+ 
+ #else  // ! _GLIBCXX_USE_C99_STDLIB
+ 
+diff --git a/libstdc++-v3/src/c++23/std-clib.cc.in b/libstdc++-v3/src/c++23/std-clib.cc.in
+index 10fc03e7ce0bf88a5c8ce3652fdb9fa67948c8c6..99ded6fb973d6ce2a13b6d8c313070247fb956ca 100644
+--- a/libstdc++-v3/src/c++23/std-clib.cc.in
++++ b/libstdc++-v3/src/c++23/std-clib.cc.in
+@@ -528,13 +528,15 @@ export C_LIB_NAMESPACE
+   using std::realloc;
+   using std::size_t;
+   using std::srand;
+   using std::strtod;
+   using std::strtof;
+   using std::strtol;
++#if !defined (__amigaos4__) || !defined (__CLIB2__)
+   using std::strtold;
++#endif
+   using std::strtoll;
+   using std::strtoul;
+   using std::strtoull;
+   using std::system;
+ #ifdef _GLIBCXX_USE_WCHAR_T
+   using std::wcstombs;
+-- 
+2.55.0
+

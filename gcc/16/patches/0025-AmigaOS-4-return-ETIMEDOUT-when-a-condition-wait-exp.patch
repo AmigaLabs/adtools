@@ -1,0 +1,98 @@
+From 1b0d60c5bac3f37b780382aa255dc5f860f5fbfd Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Wed, 30 Dec 2026 23:26:07 +0100
+Subject: [PATCH 25/25] AmigaOS 4: return ETIMEDOUT when a condition wait
+ expires
+
+Check the timer signal and queue membership together. A notification that removed the waiter wins a concurrent expiry, and an unrelated SIGF_SINGLE can still cause a spurious wake.
+---
+ libgcc/gthr-amigaos-native.c | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/libgcc/gthr-amigaos-native.c b/libgcc/gthr-amigaos-native.c
+index 76bad59bda7aa33023b634cdedc573adef7701dd..e8ee3f91a6322bdb642bc521abd979525ecc727e 100644
+--- a/libgcc/gthr-amigaos-native.c
++++ b/libgcc/gthr-amigaos-native.c
+@@ -1163,19 +1163,26 @@ __gthread_cond_wait_prepare (threadentry_t *self_thr, __internal_gthread_cond_t
+   __gthread_mutex_unlock (mutex);
+ }
+ 
+ /* SIGF_SINGLE can wake a task without a notification.  Always withdraw
+    its entry before returning, even if a timer and a signal arrived
+    together.  The caller may immediately wait on a different condition.  */
+-static void
+-__gthread_cond_wait_finish (threadentry_t *thr, __gthread_mutex_t *mutex)
++static int
++__gthread_cond_wait_finish (threadentry_t *thr, __gthread_mutex_t *mutex,
++			    int timer_fired)
+ {
++  int err;
++
+   iexec->ObtainSemaphore (&threadstore->sem);
++  /* A notifier that already removed the waiter wins a concurrent timer.
++     A stray SIGF_SINGLE alone is a spurious wake, not a timeout.  */
++  err = timer_fired && thr->cond_wait_link ? ETIMEDOUT : 0;
+   __gthread_remove_thread_from_cond_wait_list (thr);
+   iexec->ReleaseSemaphore (&threadstore->sem);
+   __gthread_mutex_lock (mutex);
++  return err;
+ }
+ 
+ int
+ __gthread_cond_wait (__gthread_cond_t *__cond, __gthread_mutex_t *mutex)
+ {
+   __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
+@@ -1186,24 +1193,23 @@ __gthread_cond_wait (__gthread_cond_t *__cond, __gthread_mutex_t *mutex)
+ 
+   __gthread_cond_wait_prepare (self_thr, cond, mutex);
+ 
+   /* Wait for a signal */
+   while (!(iexec->Wait (SIGF_SINGLE) & SIGF_SINGLE));
+ 
+-  __gthread_cond_wait_finish (self_thr, mutex);
+-  return 0;
++  return __gthread_cond_wait_finish (self_thr, mutex, 0);
+ }
+ 
+ int
+ __gthread_cond_timedwait (__gthread_cond_t *__cond,
+                           __gthread_mutex_t *mutex,
+                           const __gthread_time_t *abs_timeout)
+ {
+   __internal_gthread_cond_t *cond = (__internal_gthread_cond_t *)__cond;
+   threadentry_t *self_thr;
+-  uint32_t timer_mask;
++  uint32_t timer_mask, signals;
+   struct timeval tv_now;
+   int borrow = 0;
+   int err;
+ 
+   /* Initialize libs */
+   __gthread_once (&libs_once, init_libs);
+@@ -1238,20 +1244,20 @@ __gthread_cond_timedwait (__gthread_cond_t *__cond,
+   __gthread_cond_wait_prepare (self_thr, cond, mutex);
+ 
+   /* Wait for a signal or a timeout, note that according to
+    * some docs we should not wait on other signals when using SIGF_SINGLE,
+    * but we do it nonetheless.  */
+   timer_mask = 1UL << self_thr->timer_port->mp_SigBit;
+-  iexec->Wait (SIGF_SINGLE | timer_mask);
++  signals = iexec->Wait (SIGF_SINGLE | timer_mask);
+ 
+   if (!(iexec->CheckIO (&self_thr->timer_io->Request)))
+     iexec->AbortIO (&self_thr->timer_io->Request);
+   iexec->WaitIO (&self_thr->timer_io->Request);
+ 
+-  __gthread_cond_wait_finish (self_thr, mutex);
+-  return err;
++  return __gthread_cond_wait_finish (self_thr, mutex,
++				     (signals & timer_mask) != 0);
+ }
+ 
+ int
+ __gthread_cond_wait_recursive (__gthread_cond_t *__cond,
+ 			       __gthread_recursive_mutex_t *__mutex)
+ {
+-- 
+2.55.0
+

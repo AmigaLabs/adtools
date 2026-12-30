@@ -1,0 +1,2828 @@
+From d169e2ad454c9752a37cc63ec54a817b9c1a7818 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 13:54:33 +0100
+Subject: [PATCH 1/6] Port the AmigaOS 4 cross and native tools to binutils
+ 2.47
+
+Based on the adtools binutils 2.40 patch by Georgios Sokianos and
+the AmigaOS 4 contributors (AmigaLabs/adtools at 47b6968). Carry
+over the PowerPC ELF backend, loader, BREL and strip fixes from
+AmigaPorts/binutils-gdb at dda6e44f, with GAS and ld tests.
+
+Use clib4 Unix paths by default and support native paths with
+ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM. Use strchr for volume names
+so libiberty builds without the legacy index declaration (#41).
+This series targets binutils. The native GDB port is separate.
+---
+ bfd/Makefile.am                               |   4 +-
+ bfd/Makefile.in                               |   5 +-
+ bfd/bfd-in2.h                                 |   6 +
+ bfd/config.bfd                                |   4 +
+ bfd/configure                                 |  12 +-
+ bfd/configure.ac                              |  12 +-
+ bfd/{init.c => elf-amigaos.c}                 |  32 +-
+ .../dso2dso-dso1.h => bfd/elf-amigaos.h       |  13 +-
+ bfd/elf-bfd.h                                 |   3 +-
+ bfd/elf32-ppc.c                               | 215 +++++++++++-
+ bfd/libbfd.h                                  |   4 +
+ bfd/reloc.c                                   |  11 +
+ bfd/targets.c                                 |   2 +
+ binutils/addr2line.c                          |   4 +
+ binutils/ar.c                                 |   4 +
+ binutils/elfcomm.c                            |  12 +
+ binutils/elfedit.c                            |   4 +
+ binutils/nm.c                                 |   4 +
+ binutils/objcopy.c                            | 101 +++++-
+ binutils/objdump.c                            |   4 +
+ binutils/readelf.c                            |  15 +
+ binutils/size.c                               |   4 +
+ binutils/strings.c                            |   4 +
+ binutils/testsuite/lib/binutils-common.exp    |   3 +-
+ binutils/version.c                            |  13 +
+ elfcpp/powerpc.h                              |   6 +
+ gas/Makefile.am                               |   1 +
+ gas/Makefile.in                               |   1 +
+ gas/as.c                                      |   4 +
+ gas/config/tc-ppc.c                           |  33 +-
+ gas/config/te-amigaos.h                       |  14 +
+ gas/configure.tgt                             |   1 +
+ gas/testsuite/gas/ppc/amigaos-brel.d          |  22 ++
+ gas/testsuite/gas/ppc/amigaos-brel.s          |  12 +
+ gas/testsuite/gas/ppc/ppc.exp                 |   4 +
+ include/elf/amigaos.h                         |  27 ++
+ include/elf/ppc.h                             |   6 +
+ include/filenames.h                           |  24 ++
+ include/libiberty.h                           |   5 +
+ ld/Makefile.am                                |   1 +
+ ld/Makefile.in                                |   2 +
+ ld/configure.tgt                              |   8 +
+ ld/emulparams/amigaos.sh                      |  43 +++
+ ld/ldctor.c                                   |  24 +-
+ ld/ldlang.c                                   |   7 +
+ ld/ldmain.c                                   |  10 +
+ ld/scripttempl/elf.sc                         |   4 +-
+ ld/testsuite/ld-powerpc/amigaos-brel-strip.d  |  12 +
+ ld/testsuite/ld-powerpc/amigaos-brel.d        |  10 +
+ ld/testsuite/ld-powerpc/amigaos-brel.s        |   8 +
+ ld/testsuite/ld-powerpc/powerpc.exp           |   5 +
+ libiberty/Makefile.in                         |  14 +-
+ libiberty/configure                           |   1 +
+ libiberty/configure.ac                        |   1 +
+ libiberty/fnmatch.c                           |   4 +
+ libiberty/lbasename.c                         |  17 +
+ libiberty/make-temp-file.c                    |   4 +-
+ libiberty/pex-amigaos.c                       | 325 ++++++++++++++++++
+ 58 files changed, 1097 insertions(+), 58 deletions(-)
+ copy bfd/{init.c => elf-amigaos.c} (58%)
+ copy gdb/testsuite/gdb.base/dso2dso-dso1.h => bfd/elf-amigaos.h (73%)
+ create mode 100644 gas/config/te-amigaos.h
+ create mode 100644 gas/testsuite/gas/ppc/amigaos-brel.d
+ create mode 100644 gas/testsuite/gas/ppc/amigaos-brel.s
+ create mode 100644 include/elf/amigaos.h
+ create mode 100644 ld/emulparams/amigaos.sh
+ create mode 100644 ld/testsuite/ld-powerpc/amigaos-brel-strip.d
+ create mode 100644 ld/testsuite/ld-powerpc/amigaos-brel.d
+ create mode 100644 ld/testsuite/ld-powerpc/amigaos-brel.s
+ create mode 100644 libiberty/pex-amigaos.c
+
+diff --git a/bfd/Makefile.am b/bfd/Makefile.am
+index e4df05441eb7add7bae926c6796654778853b5f0..469749349905afa87a07357d27050f480d772e08 100644
+--- a/bfd/Makefile.am
++++ b/bfd/Makefile.am
+@@ -290,12 +290,13 @@ BFD32_BACKENDS = \
+ 	elf-m10200.lo \
+ 	elf-m10300.lo \
+ 	elf-properties.lo \
+ 	elf-sframe.lo \
+ 	elf-solaris2.lo \
+ 	elf-strtab.lo \
++	elf-amigaos.lo \
+ 	elf-vxworks.lo \
+ 	elf.lo \
+ 	elf32-am33lin.lo \
+ 	elf32-arc.lo \
+ 	elf32-arm.lo \
+ 	elf32-avr.lo \
+@@ -425,12 +426,13 @@ BFD32_BACKENDS_CFILES = \
+ 	elf-m10200.c \
+ 	elf-m10300.c \
+ 	elf-properties.c \
+ 	elf-sframe.c \
+ 	elf-solaris2.c \
+ 	elf-strtab.c \
++	elf-amigaos.c \
+ 	elf-vxworks.c \
+ 	elf.c \
+ 	elf32-am33lin.c \
+ 	elf32-arc.c \
+ 	elf32-arm.c \
+ 	elf32-avr.c \
+@@ -708,13 +710,13 @@ SOURCE_HFILES = \
+ 	elf32-dlx.h elf32-hppa.h elf32-m68hc1x.h elf32-m68k.h \
+ 	elf32-metag.h elf32-nds32.h elf32-ppc.h \
+ 	elf32-rx.h elf32-score.h elf32-sh-relocs.h elf32-spu.h \
+ 	elf32-tic6x.h elf32-tilegx.h elf32-tilepro.h elf32-v850.h \
+ 	elf64-hppa.h elf64-ppc.h elf64-tilegx.h elf-attrs.h \
+ 	elf-bfd.h elfcode.h elfcore.h elf-hppa.h elf-linker-x86.h \
+-	elf-linux-core.h elf-s390.h elf-vxworks.h \
++	elf-linux-core.h elf-s390.h elf-amigaos.h elf-vxworks.h \
+ 	elfxx-aarch64.h elfxx-ia64.h elfxx-mips.h elfxx-riscv.h \
+ 	elfxx-sparc.h elfxx-tilegx.h elfxx-x86.h elfxx-loongarch.h \
+ 	genlink.h go32stub.h hidden.h \
+ 	libaout.h libbfd.h libcoff.h libecoff.h libhppa.h \
+ 	libpei.h libxcoff.h \
+ 	mach-o.h \
+diff --git a/bfd/Makefile.in b/bfd/Makefile.in
+index 14512cf61fb37c586b5f4c13ec9f54cb3af1348f..674f6612ab858c86d1c495056a4e684435208c90 100644
+--- a/bfd/Makefile.in
++++ b/bfd/Makefile.in
+@@ -759,12 +759,13 @@ BFD32_BACKENDS = \
+ 	elf-m10200.lo \
+ 	elf-m10300.lo \
+ 	elf-properties.lo \
+ 	elf-sframe.lo \
+ 	elf-solaris2.lo \
+ 	elf-strtab.lo \
++	elf-amigaos.lo \
+ 	elf-vxworks.lo \
+ 	elf.lo \
+ 	elf32-am33lin.lo \
+ 	elf32-arc.lo \
+ 	elf32-arm.lo \
+ 	elf32-avr.lo \
+@@ -894,12 +895,13 @@ BFD32_BACKENDS_CFILES = \
+ 	elf-m10200.c \
+ 	elf-m10300.c \
+ 	elf-properties.c \
+ 	elf-sframe.c \
+ 	elf-solaris2.c \
+ 	elf-strtab.c \
++	elf-amigaos.c \
+ 	elf-vxworks.c \
+ 	elf.c \
+ 	elf32-am33lin.c \
+ 	elf32-arc.c \
+ 	elf32-arm.c \
+ 	elf32-avr.c \
+@@ -1174,13 +1176,13 @@ SOURCE_HFILES = \
+ 	elf32-dlx.h elf32-hppa.h elf32-m68hc1x.h elf32-m68k.h \
+ 	elf32-metag.h elf32-nds32.h elf32-ppc.h \
+ 	elf32-rx.h elf32-score.h elf32-sh-relocs.h elf32-spu.h \
+ 	elf32-tic6x.h elf32-tilegx.h elf32-tilepro.h elf32-v850.h \
+ 	elf64-hppa.h elf64-ppc.h elf64-tilegx.h elf-attrs.h \
+ 	elf-bfd.h elfcode.h elfcore.h elf-hppa.h elf-linker-x86.h \
+-	elf-linux-core.h elf-s390.h elf-vxworks.h \
++	elf-linux-core.h elf-s390.h elf-amigaos.h elf-vxworks.h \
+ 	elfxx-aarch64.h elfxx-ia64.h elfxx-mips.h elfxx-riscv.h \
+ 	elfxx-sparc.h elfxx-tilegx.h elfxx-x86.h elfxx-loongarch.h \
+ 	genlink.h go32stub.h hidden.h \
+ 	libaout.h libbfd.h libcoff.h libecoff.h libhppa.h \
+ 	libpei.h libxcoff.h \
+ 	mach-o.h \
+@@ -1566,12 +1568,13 @@ distclean-compile:
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-m10200.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-m10300.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-properties.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-sframe.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-solaris2.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-strtab.Plo@am__quote@
++@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-amigaos.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf-vxworks.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf32-aarch64.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf32-am33lin.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf32-arc.Plo@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/elf32-arm.Plo@am__quote@
+diff --git a/bfd/bfd-in2.h b/bfd/bfd-in2.h
+index e49d67316f349dff75813ce64be651f51bff237e..f8f72729967f3723c3ea7ce0d04fc5fd44216840 100644
+--- a/bfd/bfd-in2.h
++++ b/bfd/bfd-in2.h
+@@ -4136,12 +4136,18 @@ enum bfd_reloc_code_real
+   BFD_RELOC_PPC64_GOT_TLSGD_PCREL34,
+   BFD_RELOC_PPC64_GOT_TLSLD_PCREL34,
+   BFD_RELOC_PPC64_GOT_TPREL_PCREL34,
+   BFD_RELOC_PPC64_GOT_DTPREL_PCREL34,
+   BFD_RELOC_PPC64_TLS_PCREL,
+ 
++  /* AmigaOS PowerPC r2 base relative addressing into data section.  */
++  BFD_RELOC_PPC_AMIGAOS_BREL,
++  BFD_RELOC_PPC_AMIGAOS_BREL_LO,
++  BFD_RELOC_PPC_AMIGAOS_BREL_HI,
++  BFD_RELOC_PPC_AMIGAOS_BREL_HA,
++
+   /* The type of reloc used to build a constructor table - at the moment
+      probably a 32 bit wide absolute relocation, but the target can choose.
+      It generally does map to one of the other relocation types.  */
+   BFD_RELOC_CTOR,
+ 
+   /* ARM 26 bit pc-relative branch.  The lowest two bits must be zero and
+diff --git a/bfd/config.bfd b/bfd/config.bfd
+index 02a1a68525e28746606ff1c019ed4e5d20cd3c56..91c34dd4ebb303a3e1ddef544ebd40c8b4141786 100644
+--- a/bfd/config.bfd
++++ b/bfd/config.bfd
+@@ -1016,12 +1016,16 @@ case "${targ}" in
+ 	*-*-aix4.[3456789]* | *-*-aix[56789]*)
+ 	want64=true;;
+ 	*)
+ 	targ_cflags=-DSMALL_ARCHIVE;;
+     esac
+     ;;
++  powerpc-*-amiga*)
++    targ_defvec=powerpc_elf32_amigaos_vec
++    targ_selvecs="powerpc_elf32_vec"
++    ;;
+ #ifdef BFD64
+   powerpc64-*-aix*)
+     targ_defvec=rs6000_xcoff64_vec
+     targ_selvecs=rs6000_xcoff_vec
+     want64=true
+     ;;
+diff --git a/bfd/configure b/bfd/configure
+index 1b829384c0c9f986754acc6080edae75eb72f1ce..1ecc1ebe4a17a66ff74d99927db9f698b0619479 100755
+--- a/bfd/configure
++++ b/bfd/configure
+@@ -12381,13 +12381,20 @@ fi
+ if  test x"$enable_leading_mingw64_underscores" = xyes ; then :
+ 
+ $as_echo "#define USE_MINGW64_LEADING_UNDERSCORES 1" >>confdefs.h
+ 
+ fi
+ 
+-DEBUGDIR=${libdir}/debug
++case "$host" in
++  powerpc-*-amigaos*)
++    DEBUGDIR="SDK:gcc/lib/debug"
++    ;;
++  *)
++	DEBUGDIR=${libdir}/debug
++	;;
++esac
+ 
+ # Check whether --with-separate-debug-dir was given.
+ if test "${with_separate_debug_dir+set}" = set; then :
+   withval=$with_separate_debug_dir; DEBUGDIR="${withval}"
+ fi
+ 
+@@ -15840,13 +15847,13 @@ elf64_aarch64="elf64-aarch64.lo elfxx-aarch64.lo elf-ifunc.lo elf64.lo elf-attrs
+ elf_arc="elf32-arc.lo elf32.lo elf-attrs.lo"
+ elf_arm="elf32-arm.lo elf32.lo elf-attrs.lo"
+ elf_csky="elf32-csky.lo elf32.lo elf-attrs.lo"
+ elf32_mips="elf32-mips.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+ elfn32_mips="elfn32-mips.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+ elf64_mips="elf64-mips.lo elf64.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+-elf32_powerpc="elf32-ppc.lo elf32.lo elf-attrs.lo"
++elf32_powerpc="elf32-ppc.lo elf32.lo elf-attrs.lo elf-amigaos.lo"
+ elf64_powerpc="elf64-ppc.lo elf64-gen.lo elf64.lo elf-attrs.lo"
+ elf32_riscv="elf32-riscv.lo elfxx-riscv.lo elf-ifunc.lo elf32.lo elf-attrs.lo"
+ elf64_riscv="elf64-riscv.lo elf64.lo elfxx-riscv.lo elf-ifunc.lo elf32.lo elf-attrs.lo"
+ elf_tic6x="elf32-tic6x.lo elf32.lo elf-attrs.lo"
+ elfxx_x86="elfxx-x86.lo elf-ifunc.lo"
+ elfxx_sparc="elfxx-sparc.lo elf-attrs.lo $elf"
+@@ -16023,12 +16030,13 @@ do
+     pdp11_aout_vec)		 tb="$tb pdp11.lo" ;;
+     pef_vec)			 tb="$tb pef.lo" ;;
+     pef_xlib_vec)		 tb="$tb pef.lo" ;;
+     pj_elf32_vec)		 tb="$tb elf32-pj.lo elf32.lo $elf" ;;
+     pj_elf32_le_vec)		 tb="$tb elf32-pj.lo elf32.lo $elf" ;;
+     powerpc_boot_vec)		 tb="$tb ppcboot.lo" ;;
++    powerpc_elf32_amigaos_vec)	tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_vec)		 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_le_vec)	 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_fbsd_vec)	 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_vxworks_vec)	 tb="$tb $elf32_powerpc elf-vxworks.lo $elf" ;;
+     powerpc_elf64_vec)		 tb="$tb $elf64_powerpc $elf"; target_size=64 ;;
+     powerpc_elf64_le_vec)	 tb="$tb $elf64_powerpc $elf"; target_size=64 ;;
+diff --git a/bfd/configure.ac b/bfd/configure.ac
+index c30a75ba8b791cd6050dbe5d90d47af9b697e2e3..1e38d2db4f802e1107b0ae22fc7ed5043f6f10fd 100644
+--- a/bfd/configure.ac
++++ b/bfd/configure.ac
+@@ -153,13 +153,20 @@ AC_ARG_ENABLE(leading-mingw64-underscores,
+                  [Enable leading underscores on 64 bit mingw targets]),
+   [],[])
+ AS_IF([ test x"$enable_leading_mingw64_underscores" = xyes ],
+   [AC_DEFINE(USE_MINGW64_LEADING_UNDERSCORES, 1,
+     [Define if we should use leading underscore on 64 bit mingw targets])])
+ 
+-DEBUGDIR=${libdir}/debug
++case "$host" in
++  powerpc-*-amigaos*)
++    DEBUGDIR="SDK:gcc/lib/debug"
++    ;;
++  *)
++	DEBUGDIR=${libdir}/debug
++	;;
++esac
+ AC_ARG_WITH(separate-debug-dir,
+   AS_HELP_STRING([--with-separate-debug-dir=DIR],
+                  [Look for global separate debug info in DIR [[default=LIBDIR/debug]]]),
+ [DEBUGDIR="${withval}"])
+ AC_SUBST(DEBUGDIR)
+ 
+@@ -381,13 +388,13 @@ elf64_aarch64="elf64-aarch64.lo elfxx-aarch64.lo elf-ifunc.lo elf64.lo elf-attrs
+ elf_arc="elf32-arc.lo elf32.lo elf-attrs.lo"
+ elf_arm="elf32-arm.lo elf32.lo elf-attrs.lo"
+ elf_csky="elf32-csky.lo elf32.lo elf-attrs.lo"
+ elf32_mips="elf32-mips.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+ elfn32_mips="elfn32-mips.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+ elf64_mips="elf64-mips.lo elf64.lo elfxx-mips.lo elf32.lo elf-attrs.lo"
+-elf32_powerpc="elf32-ppc.lo elf32.lo elf-attrs.lo"
++elf32_powerpc="elf32-ppc.lo elf32.lo elf-attrs.lo elf-amigaos.lo"
+ elf64_powerpc="elf64-ppc.lo elf64-gen.lo elf64.lo elf-attrs.lo"
+ elf32_riscv="elf32-riscv.lo elfxx-riscv.lo elf-ifunc.lo elf32.lo elf-attrs.lo"
+ elf64_riscv="elf64-riscv.lo elf64.lo elfxx-riscv.lo elf-ifunc.lo elf32.lo elf-attrs.lo"
+ elf_tic6x="elf32-tic6x.lo elf32.lo elf-attrs.lo"
+ elfxx_x86="elfxx-x86.lo elf-ifunc.lo"
+ elfxx_sparc="elfxx-sparc.lo elf-attrs.lo $elf"
+@@ -564,12 +571,13 @@ do
+     pdp11_aout_vec)		 tb="$tb pdp11.lo" ;;
+     pef_vec)			 tb="$tb pef.lo" ;;
+     pef_xlib_vec)		 tb="$tb pef.lo" ;;
+     pj_elf32_vec)		 tb="$tb elf32-pj.lo elf32.lo $elf" ;;
+     pj_elf32_le_vec)		 tb="$tb elf32-pj.lo elf32.lo $elf" ;;
+     powerpc_boot_vec)		 tb="$tb ppcboot.lo" ;;
++    powerpc_elf32_amigaos_vec)	tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_vec)		 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_le_vec)	 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_fbsd_vec)	 tb="$tb $elf32_powerpc $elf" ;;
+     powerpc_elf32_vxworks_vec)	 tb="$tb $elf32_powerpc elf-vxworks.lo $elf" ;;
+     powerpc_elf64_vec)		 tb="$tb $elf64_powerpc $elf"; target_size=64 ;;
+     powerpc_elf64_le_vec)	 tb="$tb $elf64_powerpc $elf"; target_size=64 ;;
+diff --git a/bfd/init.c b/bfd/elf-amigaos.c
+similarity index 58%
+copy from bfd/init.c
+copy to bfd/elf-amigaos.c
+index b15a6cac0244d3b2eea5f02959773847f28b6141..cfc2bef702536a95a72d7dbf5a865217c6ef72e4 100644
+--- a/bfd/init.c
++++ b/bfd/elf-amigaos.c
+@@ -1,9 +1,8 @@
+-/* bfd initialization stuff
+-   Copyright (C) 1990-2026 Free Software Foundation, Inc.
+-   Written by Steve Chamberlain of Cygnus Support.
++/* AmigaOS 4 support for ELF
++   Copyright (C) 2005-2023 Free Software Foundation, Inc.
+ 
+    This file is part of BFD, the Binary File Descriptor library.
+ 
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 3 of the License, or
+@@ -12,24 +11,23 @@
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+ 
+    You should have received a copy of the GNU General Public License
+-   along with this program; if not, write to the Free Software
+-   Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+-   MA 02110-1301, USA.  */
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
+ 
+ #include "sysdep.h"
+ #include "bfd.h"
+ #include "libbfd.h"
+-
+-/*
+-SECTION
+-	Initialization
+-
+-SUBSECTION
+-	Initialization functions
+-
+-	These are the functions that handle initializing a BFD.
+-*/
+-
++#include "elf-bfd.h"
++#include "elf-amigaos.h"
++#include "elf/amigaos.h"
++
++/* Mark dynamic binaries for version 2 of the AmigaOS loader.  */
++
++bool
++_bfd_elf_amigaos_add_dynamic_tags (struct bfd_link_info *info)
++{
++  return (elf_hash_table (info)->target_os != is_amigaos
++	  || _bfd_elf_add_dynamic_entry (info, DT_AMIGAOS_DYNVERSION, 2));
++}
+diff --git a/gdb/testsuite/gdb.base/dso2dso-dso1.h b/bfd/elf-amigaos.h
+similarity index 73%
+copy from gdb/testsuite/gdb.base/dso2dso-dso1.h
+copy to bfd/elf-amigaos.h
+index ce9790132f0c49e6d68e8e11fe4b7a3261dc96e6..141a3ddea8c63eb58e3b1cfa282c51f5040abec0 100644
+--- a/gdb/testsuite/gdb.base/dso2dso-dso1.h
++++ b/bfd/elf-amigaos.h
+@@ -1,9 +1,10 @@
+-/* Copyright 2015-2026 Free Software Foundation, Inc.
++/* AmigaOS 4 support for ELF
++   Copyright (C) 2005-2023 Free Software Foundation, Inc.
+ 
+-   This file is part of GDB.
++   This file is part of BFD, the Binary File Descriptor library.
+ 
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.
+ 
+@@ -12,12 +13,10 @@
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+ 
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
+ 
+-#ifndef DSO2DSO_DSO1_H
+-#define DSO2DSO_DSO1_H
++#include "elf/common.h"
++#include "elf/internal.h"
+ 
+-extern int sub1 (void);
+-
+-#endif
++bool _bfd_elf_amigaos_add_dynamic_tags (struct bfd_link_info *);
+diff --git a/bfd/elf-bfd.h b/bfd/elf-bfd.h
+index 88d359259870253ea95c400741cbad7db6970452..2436d4e3b3d64fb4a7e115eaabe259bb3b9ffbbc 100644
+--- a/bfd/elf-bfd.h
++++ b/bfd/elf-bfd.h
+@@ -609,13 +609,14 @@ struct bfd_link_needed_list
+ };
+ 
+ enum elf_target_os
+ {
+   is_normal,
+   is_solaris,	/* Solaris.  */
+-  is_vxworks	/* VxWorks.  */
++  is_vxworks,	/* VxWorks.  */
++  is_amigaos	/* AmigaOS 4.  */
+ };
+ 
+ /* Used by bfd_sym_from_r_symndx to cache a small number of local
+    symbols.  */
+ #define LOCAL_SYM_CACHE_SIZE 32
+ struct sym_cache
+diff --git a/bfd/elf32-ppc.c b/bfd/elf32-ppc.c
+index e3b54336da504e91295600688d9c648b07a0bbd0..bd65c4b5118e0662280ef6716b15c37919dd742b 100644
+--- a/bfd/elf32-ppc.c
++++ b/bfd/elf32-ppc.c
+@@ -28,13 +28,15 @@
+ #include <stdarg.h>
+ #include "bfd.h"
+ #include "bfdlink.h"
+ #include "libbfd.h"
+ #include "elf-bfd.h"
+ #include "elf/ppc.h"
++#include "elf/amigaos.h"
+ #include "elf32-ppc.h"
++#include "elf-amigaos.h"
+ #include "elf-vxworks.h"
+ #include "dwarf2.h"
+ #include "opcode/ppc.h"
+ 
+ /* All users of this file have bfd_octets_per_byte (abfd, sec) == 1.  */
+ #define OCTETS_PER_BYTE(ABFD, SEC) 1
+@@ -575,12 +577,29 @@ static reloc_howto_type ppc_elf_howto_raw[] = {
+   /* Relocation not handled: R_PPC_EMB_RELSEC16 */
+   /* Relocation not handled: R_PPC_EMB_RELST_LO */
+   /* Relocation not handled: R_PPC_EMB_RELST_HI */
+   /* Relocation not handled: R_PPC_EMB_RELST_HA */
+   /* Relocation not handled: R_PPC_EMB_BIT_FLD */
+ 
++  /* A standard 32 bit base relative relocation.  */
++  HOW (R_PPC_AMIGAOS_BREL, 4, 32, 0xffffffff, 0, false, bitfield,
++       bfd_elf_generic_reloc),
++
++  /* A 16 bit base relative relocation without overflow.  */
++  HOW (R_PPC_AMIGAOS_BREL_LO, 2, 16, 0xffff, 0, false, dont,
++       bfd_elf_generic_reloc),
++
++  /* The high order 16 bits of a base relative address.  */
++  HOW (R_PPC_AMIGAOS_BREL_HI, 2, 16, 0xffff, 16, false, dont,
++       bfd_elf_generic_reloc),
++
++  /* The high order 16 bits of a base relative address, plus 1 if the contents
++     of the low 16 bits, treated as a signed number, is negative.  */
++  HOW (R_PPC_AMIGAOS_BREL_HA, 2, 16, 0xffff, 16, false, dont,
++       ppc_elf_addr16_ha_reloc),
++
+   /* PC relative relocation against either _SDA_BASE_ or _SDA2_BASE_, filling
+      in the 16 bit signed offset from the appropriate base, and filling in the
+      register field with the appropriate register (0, 2, or 13).  */
+   HOW (R_PPC_EMB_RELSDA, 2, 16, 0xffff, 0, false, signed,
+        ppc_elf_unhandled_reloc),
+ 
+@@ -820,12 +839,16 @@ ppc_elf_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
+     case BFD_RELOC_PPC_EMB_RELSEC16:	r = R_PPC_EMB_RELSEC16;		break;
+     case BFD_RELOC_PPC_EMB_RELST_LO:	r = R_PPC_EMB_RELST_LO;		break;
+     case BFD_RELOC_PPC_EMB_RELST_HI:	r = R_PPC_EMB_RELST_HI;		break;
+     case BFD_RELOC_PPC_EMB_RELST_HA:	r = R_PPC_EMB_RELST_HA;		break;
+     case BFD_RELOC_PPC_EMB_BIT_FLD:	r = R_PPC_EMB_BIT_FLD;		break;
+     case BFD_RELOC_PPC_EMB_RELSDA:	r = R_PPC_EMB_RELSDA;		break;
++    case BFD_RELOC_PPC_AMIGAOS_BREL:	r = R_PPC_AMIGAOS_BREL;		break;
++    case BFD_RELOC_PPC_AMIGAOS_BREL_LO:	r = R_PPC_AMIGAOS_BREL_LO;	break;
++    case BFD_RELOC_PPC_AMIGAOS_BREL_HI:	r = R_PPC_AMIGAOS_BREL_HI;	break;
++    case BFD_RELOC_PPC_AMIGAOS_BREL_HA:	r = R_PPC_AMIGAOS_BREL_HA;	break;
+     case BFD_RELOC_PPC_VLE_REL8:	r = R_PPC_VLE_REL8;		break;
+     case BFD_RELOC_PPC_VLE_REL15:	r = R_PPC_VLE_REL15;		break;
+     case BFD_RELOC_PPC_VLE_REL24:	r = R_PPC_VLE_REL24;		break;
+     case BFD_RELOC_PPC_VLE_LO16A:	r = R_PPC_VLE_LO16A;		break;
+     case BFD_RELOC_PPC_VLE_LO16D:	r = R_PPC_VLE_LO16D;		break;
+     case BFD_RELOC_PPC_VLE_HI16A:	r = R_PPC_VLE_HI16A;		break;
+@@ -2315,16 +2338,18 @@ ppc_elf_create_got (bfd *abfd, struct bfd_link_info *info)
+   if (!_bfd_elf_create_got_section (abfd, info))
+     return false;
+ 
+   htab = ppc_elf_hash_table (info);
+   if (htab->elf.target_os != is_vxworks)
+     {
+-      /* The powerpc .got has a blrl instruction in it.  Mark it
+-	 executable.  */
+-      flagword flags = (SEC_ALLOC | SEC_LOAD | SEC_CODE | SEC_HAS_CONTENTS
++      /* The PowerPC .got normally contains a blrl instruction.
++	 AmigaOS requires a writable data section instead.  */
++      flagword flags = (SEC_ALLOC | SEC_LOAD | SEC_HAS_CONTENTS
+ 			| SEC_IN_MEMORY | SEC_LINKER_CREATED);
++      if (htab->elf.target_os != is_amigaos)
++	flags |= SEC_CODE;
+       if (!bfd_set_section_flags (htab->elf.sgot, flags))
+ 	return false;
+     }
+ 
+   return true;
+ }
+@@ -2481,12 +2506,14 @@ ppc_elf_create_dynamic_sections (bfd *abfd, struct bfd_link_info *info)
+       && !elf_vxworks_create_dynamic_sections (abfd, info, &htab->srelplt2))
+     return false;
+ #endif /* OBJ_MAYBE_ELF_VXWORKS */
+ 
+   s = htab->elf.splt;
+   flags = SEC_ALLOC | SEC_CODE | SEC_LINKER_CREATED;
++  if (htab->elf.target_os == is_amigaos)
++    flags |= SEC_READONLY;
+   if (htab->plt_type == PLT_VXWORKS)
+     /* The VxWorks PLT is a loaded section with contents.  */
+     flags |= SEC_HAS_CONTENTS | SEC_LOAD | SEC_READONLY;
+   return bfd_set_section_flags (s, flags);
+ }
+ 
+@@ -3136,12 +3163,19 @@ ppc_elf_check_relocs (bfd *abfd,
+ 	    {
+ 	      ppc_elf_hash_entry (h)->has_sda_refs = true;
+ 	      h->non_got_ref = true;
+ 	    }
+ 	  break;
+ 
++	  /* These don't work with a GOT */
++	case R_PPC_AMIGAOS_BREL:
++	case R_PPC_AMIGAOS_BREL_HI:
++	case R_PPC_AMIGAOS_BREL_LO:
++	case R_PPC_AMIGAOS_BREL_HA:
++	  break;
++
+ 	case R_PPC_VLE_REL8:
+ 	case R_PPC_VLE_REL15:
+ 	case R_PPC_VLE_REL24:
+ 	case R_PPC_VLE_LO16A:
+ 	case R_PPC_VLE_LO16D:
+ 	case R_PPC_VLE_HI16A:
+@@ -4897,12 +4931,13 @@ ppc_elf_adjust_dynamic_symbol (struct bfd_link_info *info,
+       doesn't work on VxWorks, where we can not have dynamic
+       relocations (other than copy and jump slot relocations) in an
+       executable.  */
+   if (ELIMINATE_COPY_RELOCS
+       && !ppc_elf_hash_entry (h)->has_sda_refs
+       && htab->elf.target_os != is_vxworks
++      && htab->elf.target_os != is_amigaos
+       && !h->def_regular
+       && !alias_readonly_dynrelocs (h))
+     return true;
+ 
+   /* We must allocate the symbol in our .dynbss section, which will
+      become part of the .bss section of the executable.  There will be
+@@ -5883,12 +5918,15 @@ ppc_elf_late_size_sections (struct bfd_link_info *info)
+ #define add_dynamic_entry(TAG, VAL) \
+   _bfd_elf_add_dynamic_entry (info, TAG, VAL)
+ 
+       if (!_bfd_elf_maybe_vxworks_add_dynamic_tags (info, relocs))
+ 	return false;
+ 
++      if (!_bfd_elf_amigaos_add_dynamic_tags (info))
++	return false;
++
+       if (htab->plt_type == PLT_NEW
+ 	  && htab->glink != NULL
+ 	  && htab->glink->size != 0)
+ 	{
+ 	  if (!add_dynamic_entry (DT_PPC_GOT, 0))
+ 	    return false;
+@@ -6976,12 +7014,13 @@ ppc_elf_relocate_section (struct bfd_link_info *info,
+   struct ppc_elf_link_hash_table *htab;
+   Elf_Internal_Rela *rel;
+   Elf_Internal_Rela *wrel;
+   Elf_Internal_Rela *relend;
+   Elf_Internal_Rela outrel;
+   asection *got2;
++  asection *data_section = NULL;
+   bfd_vma *local_got_offsets;
+   bool ret = true;
+   bfd_vma d_offset = (bfd_big_endian (input_bfd) ? 2 : 0);
+   bool is_vxworks_tls;
+   unsigned int picfixup_size = 0;
+   struct ppc_elf_relax_info *relax_info = NULL;
+@@ -8041,12 +8080,72 @@ ppc_elf_relocate_section (struct bfd_link_info *info,
+ 	case R_PPC_ADDR16_HI:
+ 	case R_PPC_ADDR16_HA:
+ 	case R_PPC_UADDR32:
+ 	case R_PPC_UADDR16:
+ 	  goto dodyn;
+ 
++	  /* Relocate against the start of the output .data section, which
++	     AmigaOS keeps in r2.  The value is the distance between two
++	     addresses in this module, so it needs no dynamic relocation.  */
++	case R_PPC_AMIGAOS_BREL:
++	case R_PPC_AMIGAOS_BREL_HI:
++	case R_PPC_AMIGAOS_BREL_LO:
++	case R_PPC_AMIGAOS_BREL_HA:
++	  {
++	    const char *name;
++
++	    /* A symbol defined in a shared object has no address in this
++	       module.  */
++	    if (sec != NULL && sec->output_section == NULL)
++	      {
++		unresolved_reloc = true;
++		break;
++	      }
++
++	    if (data_section == NULL)
++	      data_section = bfd_get_section_by_name (info->output_bfd, ".data");
++	    if (data_section == NULL)
++	      {
++		_bfd_error_handler
++		  /* xgettext:c-format */
++		  (_("%pB: %s relocation against `%s' without a .data "
++		     "output section"),
++		   input_bfd, howto->name, sym_name);
++		bfd_set_error (bfd_error_bad_value);
++		ret = false;
++		goto copy_reloc;
++	      }
++
++	    if (sec != NULL)
++	      {
++		name = bfd_section_name (sec->output_section);
++		if (strcmp (name, ".sdata") != 0
++		    && strcmp (name, ".sbss") != 0
++		    && strcmp (name, ".data") != 0
++		    && strcmp (name, ".bss") != 0
++		    && strncmp (name, ".ctors", 6) != 0
++		    && strncmp (name, ".dtors", 6) != 0)
++		  {
++		    _bfd_error_handler
++		      /* xgettext:c-format */
++		      (_("%pB: the target (%s) of a %s relocation is "
++			 "in the wrong output section (%s)"),
++		       input_bfd, sym_name, howto->name, name);
++		    bfd_set_error (bfd_error_bad_value);
++		    ret = false;
++		    goto copy_reloc;
++		  }
++	      }
++
++	    addend -= data_section->vma;
++
++	    if (r_type == R_PPC_AMIGAOS_BREL_HA)
++	      addend += ((relocation + addend) & 0x8000) << 1;
++	  }
++	  break;
++
+ 	case R_PPC_VLE_REL8:
+ 	case R_PPC_VLE_REL15:
+ 	case R_PPC_VLE_REL24:
+ 	case R_PPC_REL24:
+ 	case R_PPC_REL14:
+ 	case R_PPC_REL14_BRTAKEN:
+@@ -10422,12 +10521,122 @@ ppc_elf_finish_dynamic_sections (struct bfd_link_info *info,
+ #define elf_backend_action_discarded		ppc_elf_action_discarded
+ #define elf_backend_init_index_section		_bfd_elf_init_1_index_section
+ #define elf_backend_lookup_section_flags_hook	ppc_elf_lookup_section_flags
+ 
+ #include "elf32-target.h"
+ 
++/* AmigaOS 4 Target */
++
++#undef  TARGET_LITTLE_SYM
++#undef  TARGET_LITTLE_NAME
++
++#undef  TARGET_BIG_SYM
++#define TARGET_BIG_SYM  powerpc_elf32_amigaos_vec
++#undef  TARGET_BIG_NAME
++#define TARGET_BIG_NAME "elf32-powerpc-amigaos"
++
++#undef ELF_TARGET_OS
++#define ELF_TARGET_OS		is_amigaos
++
++/* elf.library expects .rodata in its own load segment.  */
++static int
++ppc_elf_amigaos_additional_program_headers (bfd *abfd,
++					   struct bfd_link_info *info)
++{
++  return (ppc_elf_additional_program_headers (abfd, info)
++	  + (bfd_get_section_by_name (abfd, ".rodata") != NULL));
++}
++
++/* Move sections at and after INDEX into a new PT_LOAD.  */
++static bool
++amigaos_split_segment (bfd *abfd, struct elf_segment_map *seg,
++		       unsigned int index)
++{
++  unsigned int count = seg->count - index;
++  struct elf_segment_map *part;
++  size_t size = sizeof (*part) + (count - 1) * sizeof (asection *);
++
++  part = bfd_zalloc (abfd, size);
++  if (part == NULL)
++    return false;
++
++  part->p_type = PT_LOAD;
++  part->p_flags = PF_R;
++  part->count = count;
++  memcpy (part->sections, seg->sections + index, count * sizeof (asection *));
++  part->next = seg->next;
++  seg->next = part;
++  seg->count = index;
++  return true;
++}
++
++static bool
++ppc_elf_amigaos_modify_segment_map (bfd *abfd, struct bfd_link_info *info)
++{
++  asection *rodata = bfd_get_section_by_name (abfd, ".rodata");
++
++  if (rodata != NULL)
++    for (struct elf_segment_map *seg = elf_seg_map (abfd);
++	 seg != NULL; seg = seg->next)
++      if (seg->p_type == PT_LOAD && seg->count > 1)
++	for (unsigned int i = 0; i < seg->count; i++)
++	  if (seg->sections[i] == rodata)
++	    {
++	      if (i + 1 < seg->count && !amigaos_split_segment (abfd, seg, i + 1))
++		return false;
++	      if (i != 0 && !amigaos_split_segment (abfd, seg, i))
++		return false;
++	      break;
++	    }
++
++  return ppc_elf_modify_segment_map (abfd, info);
++}
++
++static bool
++ppc_elf_amigaos_finish_dynamic_symbol (struct bfd_link_info *info,
++				      struct elf_link_hash_entry *h,
++				      Elf_Internal_Sym *sym)
++{
++  /* As Thomas Frieden noted, elf.library needs the PLT stub address
++     for R_PPC_JMP_SLOT relocations against imported functions.  */
++  if (!h->def_regular && !h->pointer_equality_needed)
++    for (struct plt_entry *ent = h->plt.plist; ent != NULL; ent = ent->next)
++      if (ent->plt.offset != (bfd_vma) -1)
++	{
++	  h->pointer_equality_needed = 1;
++	  break;
++	}
++
++  return ppc_elf_finish_dynamic_symbol (info, h, sym);
++}
++
++#undef elf_backend_additional_program_headers
++#define elf_backend_additional_program_headers	ppc_elf_amigaos_additional_program_headers
++
++#undef elf_backend_modify_segment_map
++#define elf_backend_modify_segment_map			ppc_elf_amigaos_modify_segment_map
++
++#undef elf_backend_finish_dynamic_symbol
++#define elf_backend_finish_dynamic_symbol	ppc_elf_amigaos_finish_dynamic_symbol
++
++#undef elf32_bed
++#define elf32_bed	elf32_powerpc_amigaos_bed
++
++#include "elf32-target.h"
++
++/* Restore the defaults changed for AmigaOS, so that the targets below
++   do not inherit them.  */
++
++#undef ELF_TARGET_OS
++#undef elf_backend_additional_program_headers
++#define elf_backend_additional_program_headers	ppc_elf_additional_program_headers
++#undef elf_backend_modify_segment_map
++#define elf_backend_modify_segment_map		ppc_elf_modify_segment_map
++#undef elf_backend_finish_dynamic_symbol
++#define elf_backend_finish_dynamic_symbol	ppc_elf_finish_dynamic_symbol
++
+ /* FreeBSD Target */
+ 
+ #undef  TARGET_LITTLE_SYM
+ #undef  TARGET_LITTLE_NAME
+ 
+ #undef  TARGET_BIG_SYM
+diff --git a/bfd/libbfd.h b/bfd/libbfd.h
+index 27bc0875cf65dc0c954e73b1cef6d5a794d34567..ca0a4910953cf81a73f14f735c483b84cfb66548 100644
+--- a/bfd/libbfd.h
++++ b/bfd/libbfd.h
+@@ -1654,12 +1654,16 @@ static const char *const bfd_reloc_code_real_names[] = { "@@uninitialized@@",
+   "BFD_RELOC_PPC64_DTPREL34",
+   "BFD_RELOC_PPC64_GOT_TLSGD_PCREL34",
+   "BFD_RELOC_PPC64_GOT_TLSLD_PCREL34",
+   "BFD_RELOC_PPC64_GOT_TPREL_PCREL34",
+   "BFD_RELOC_PPC64_GOT_DTPREL_PCREL34",
+   "BFD_RELOC_PPC64_TLS_PCREL",
++  "BFD_RELOC_PPC_AMIGAOS_BREL",
++  "BFD_RELOC_PPC_AMIGAOS_BREL_LO",
++  "BFD_RELOC_PPC_AMIGAOS_BREL_HI",
++  "BFD_RELOC_PPC_AMIGAOS_BREL_HA",
+   "BFD_RELOC_CTOR",
+   "BFD_RELOC_ARM_PCREL_BRANCH",
+   "BFD_RELOC_ARM_PCREL_BLX",
+   "BFD_RELOC_THUMB_PCREL_BLX",
+   "BFD_RELOC_ARM_PCREL_CALL",
+   "BFD_RELOC_ARM_PCREL_JUMP",
+diff --git a/bfd/reloc.c b/bfd/reloc.c
+index 6b9e00da5d61d0244cb60833ff215fe939f1f416..f65cafc2f35de43066b4c3dd23adbcabc1e65032 100644
+--- a/bfd/reloc.c
++++ b/bfd/reloc.c
+@@ -2791,12 +2791,23 @@ ENUMX
+   BFD_RELOC_PPC64_GOT_DTPREL_PCREL34
+ ENUMX
+   BFD_RELOC_PPC64_TLS_PCREL
+ ENUMDOC
+   PowerPC and PowerPC64 thread-local storage relocations.
+ 
++ENUM
++  BFD_RELOC_PPC_AMIGAOS_BREL
++ENUMX
++  BFD_RELOC_PPC_AMIGAOS_BREL_LO
++ENUMX
++  BFD_RELOC_PPC_AMIGAOS_BREL_HI
++ENUMX
++  BFD_RELOC_PPC_AMIGAOS_BREL_HA
++ENUMDOC
++  AmigaOS PowerPC r2 base relative addressing into data section.
++
+ ENUM
+   BFD_RELOC_CTOR
+ ENUMDOC
+   The type of reloc used to build a constructor table - at the moment
+   probably a 32 bit wide absolute relocation, but the target can choose.
+   It generally does map to one of the other relocation types.
+diff --git a/bfd/targets.c b/bfd/targets.c
+index fcf650410dcbba1cf1b36db2b09de7acc5722b57..8bea948df329b1abe49341eeb72ef92f3ec6b847 100644
+--- a/bfd/targets.c
++++ b/bfd/targets.c
+@@ -843,12 +843,13 @@ extern const bfd_target pdp11_aout_vec;
+ extern const bfd_target pef_vec;
+ extern const bfd_target pef_xlib_vec;
+ extern const bfd_target pj_elf32_vec;
+ extern const bfd_target pj_elf32_le_vec;
+ extern const bfd_target plugin_vec;
+ extern const bfd_target powerpc_boot_vec;
++extern const bfd_target powerpc_elf32_amigaos_vec;
+ extern const bfd_target powerpc_elf32_vec;
+ extern const bfd_target powerpc_elf32_le_vec;
+ extern const bfd_target powerpc_elf32_fbsd_vec;
+ extern const bfd_target powerpc_elf32_vxworks_vec;
+ extern const bfd_target powerpc_elf64_vec;
+ extern const bfd_target powerpc_elf64_le_vec;
+@@ -1228,12 +1229,13 @@ static const bfd_target * const _bfd_target_vector[] =
+ 	&pef_xlib_vec,
+ 
+ 	&pj_elf32_vec,
+ 	&pj_elf32_le_vec,
+ 
+ 	&powerpc_boot_vec,
++	&powerpc_elf32_amigaos_vec,
+ 	&powerpc_elf32_vec,
+ 	&powerpc_elf32_le_vec,
+ 	&powerpc_elf32_fbsd_vec,
+ 	&powerpc_elf32_vxworks_vec,
+ #ifdef BFD64
+ 	&powerpc_elf64_vec,
+diff --git a/binutils/addr2line.c b/binutils/addr2line.c
+index f8c110f532f0357913ad4543a82fabfb212f5863..eb73b07df3d7cc162ddefd447534c6310c5dd1ee 100644
+--- a/binutils/addr2line.c
++++ b/binutils/addr2line.c
+@@ -489,12 +489,16 @@ process_file (const char *file_name, const char *section_name,
+   return 0;
+ }
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   const char *file_name;
+   const char *section_name;
+   char *target;
+   int c;
+ 
+ #ifdef HAVE_LC_MESSAGES
+diff --git a/binutils/ar.c b/binutils/ar.c
+index e865ecb9a3bf1e90c48f56ece271c62f191216c7..b191b5863809fb55e1366187de2ec37870601ff3 100644
+--- a/binutils/ar.c
++++ b/binutils/ar.c
+@@ -694,12 +694,16 @@ ranlib_main (int argc, char **argv)
+ 
+ int main (int, char **);
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int arg_index;
+   char **files;
+   int file_count;
+   char *inarch_filename;
+   int i;
+ 
+diff --git a/binutils/elfcomm.c b/binutils/elfcomm.c
+index 4a4f536822088cf62e0aea24493c7b7bd14ed3ea..a9d441f66ca4ccb151ae1158ed708d0da75433cb 100644
+--- a/binutils/elfcomm.c
++++ b/binutils/elfcomm.c
+@@ -32,12 +32,24 @@
+ #include "aout/ar.h"
+ #include "elfcomm.h"
+ #include <assert.h>
+ 
+ extern char *program_name;
+ 
++/* clib4 supplies its own error and warn symbols.  */
++#if defined(__amigaos4__) && defined(__CLIB4__)
++/* FIXME:  This definition really ought to be in ansidecl.h.  */
++#ifndef ATTRIBUTE_WEAK
++#define ATTRIBUTE_WEAK __attribute__((weak))
++#endif
++
++/* Allow the following two functions to be overridden if desired.  */
++void error (const char *, ...) ATTRIBUTE_WEAK;
++void warn (const char *, ...) ATTRIBUTE_WEAK;
++#endif
++
+ void
+ error (const char *message, ...)
+ {
+   va_list args;
+ 
+   /* Try to keep error messages in sync with the program's normal output.  */
+diff --git a/binutils/elfedit.c b/binutils/elfedit.c
+index d9d269d88fd48f3586e5c9baec769c6a3adf7231..cf7bf578759227702f7e584b30543d7324869cb8 100644
+--- a/binutils/elfedit.c
++++ b/binutils/elfedit.c
+@@ -989,12 +989,16 @@ usage (FILE *stream, int exit_status)
+   exit (exit_status);
+ }
+ 
+ int
+ main (int argc, char ** argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int c, status;
+   char *end;
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+ #endif
+diff --git a/binutils/nm.c b/binutils/nm.c
+index c5f7e68e9dfdd7ee24c2335d9d2bbecc7f69c7fc..0235e881b794f30e0509ebfa461cdd358e4f8a70 100644
+--- a/binutils/nm.c
++++ b/binutils/nm.c
+@@ -1967,12 +1967,16 @@ just_print_symbol_name (struct extended_symbol_info *info, bfd *abfd)
+   print_symname ("%s", info, NULL, abfd);
+ }
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int c;
+   int retval;
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+ #endif
+diff --git a/binutils/objcopy.c b/binutils/objcopy.c
+index 4ab7e8997b53d26ac71bc71dfdb0fa0da2b0ea37..9e3fa1c06f08ce4d99243c3f884d27c17fbf4149 100644
+--- a/binutils/objcopy.c
++++ b/binutils/objcopy.c
+@@ -120,12 +120,15 @@ enum strip_action
+   STRIP_ALL		/* Strip all symbols.  */
+ };
+ 
+ /* Which symbols to remove.  */
+ static enum strip_action strip_symbols = STRIP_UNDEF;
+ 
++/* Shall we strip unneeded relative relocs? */
++static int strip_unneeded_rel_relocs;
++
+ enum locals_action
+ {
+   LOCALS_UNDEF,
+   LOCALS_START_L,	/* Discard locals starting with L.  */
+   LOCALS_ALL		/* Discard all locals.  */
+ };
+@@ -367,12 +370,13 @@ enum command_line_switch
+   OPTION_SET_START,
+   OPTION_SREC_FORCES3,
+   OPTION_SREC_LEN,
+   OPTION_STACK,
+   OPTION_STRIP_DWO,
+   OPTION_STRIP_SECTION_HEADERS,
++  OPTION_STRIP_UNNEEDED_REL_RELOCS,
+   OPTION_STRIP_SYMBOLS,
+   OPTION_STRIP_UNNEEDED,
+   OPTION_STRIP_UNNEEDED_SYMBOL,
+   OPTION_STRIP_UNNEEDED_SYMBOLS,
+   OPTION_SUBSYSTEM,
+   OPTION_UPDATE_SECTION,
+@@ -412,12 +416,13 @@ static struct option strip_options[] =
+   {"strip-section-headers", no_argument, 0, OPTION_STRIP_SECTION_HEADERS},
+   {"strip-all", no_argument, 0, 's'},
+   {"strip-debug", no_argument, 0, 'S'},
+   {"strip-dwo", no_argument, 0, OPTION_STRIP_DWO},
+   {"strip-symbol", required_argument, 0, 'N'},
+   {"strip-unneeded", no_argument, 0, OPTION_STRIP_UNNEEDED},
++  {"strip-unneeded-rel-relocs", no_argument, 0, OPTION_STRIP_UNNEEDED_REL_RELOCS},
+   {"target", required_argument, 0, 'F'},
+   {"verbose", no_argument, 0, 'v'},
+   {"version", no_argument, 0, 'V'},
+   {"wildcard", no_argument, 0, 'w'},
+   {0, no_argument, 0, 0}
+ };
+@@ -1586,23 +1591,48 @@ create_new_symbol (struct addsym_node *ptr, bfd *obfd)
+     }
+   else
+     sym->section = bfd_abs_section_ptr;
+   return sym;
+ }
+ 
++/* Return true if ABFD uses the AmigaOS 4 ELF loader.  */
++
++static bool
++is_amigaos_elf (bfd *abfd)
++{
++  return (bfd_get_flavour (abfd) == bfd_target_elf_flavour
++	  && get_elf_backend_data (abfd)->target_os == is_amigaos);
++}
++
++/* Return true if NAME is one of the symbols that the loader needs in
++   an executable even after strip --strip-all: the entry point
++   _start, the __amigaos4__ and __amigappc__ markers that identify
++   the file (there is no official OS/ABI value for AmigaOS), and
++   _SDA_BASE_ for the small data model.  */
++
++static bool
++is_amigaos_keep_symbol (const char *name)
++{
++  return (strcmp (name, "_start") == 0
++	  || strcmp (name, "__amigaos4__") == 0
++	  || strcmp (name, "__amigappc__") == 0
++	  || strcmp (name, "_SDA_BASE_") == 0);
++}
++
+ /* Choose which symbol entries to copy; put the result in OSYMS.
+    We don't copy in place, because that confuses the relocs.
+    Update the number of symbols to print.  */
+ 
+ static bool
+ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+ 		asymbol **isyms, long *symcount)
+ {
+   asymbol **from = isyms, **to = osyms;
+   long src_count = 0, dst_count = 0;
+   int relocatable = (abfd->flags & (EXEC_P | DYNAMIC)) == 0;
++  bool aos4_elf = is_amigaos_elf (obfd);
+ 
+   for (; src_count < *symcount; src_count++)
+     {
+       asymbol *sym = from[src_count];
+       flagword flags = sym->flags;
+       char *name = (char *) bfd_asymbol_name (sym);
+@@ -1611,12 +1641,18 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+       bool undefined;
+       bool rem_leading_char;
+       bool add_leading_char;
+ 
+       undefined = bfd_is_und_section (bfd_asymbol_section (sym));
+ 
++      /* AmigaOS 4 executables are relocated at load time, so with
++	 --strip-all keep the undefined symbols that relocations
++	 refer to.  */
++      if (aos4_elf && strip_symbols == STRIP_ALL && undefined)
++	add_specific_symbol (name, keep_specific_htab);
++
+       if (add_sym_list)
+ 	{
+ 	  struct addsym_node *ptr;
+ 
+ 	  if (need_sym_before (&ptr, name))
+ 	    to[dst_count++] = create_new_symbol (ptr, obfd);
+@@ -1696,13 +1732,15 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+ 	  strcpy (ptr, name);
+ 	  bfd_set_asymbol_name (sym, n);
+ 	  name = n;
+ 	}
+ 
+       if (strip_symbols == STRIP_ALL)
+-	keep = false;
++	/* Never strip everything on AmigaOS 4, the OS needs a few
++	   global symbols, see is_amigaos_keep_symbol.  */
++	keep = aos4_elf && is_amigaos_keep_symbol (name);
+       else if ((flags & BSF_KEEP) != 0		/* Used in relocation.  */
+ 	       || ((flags & BSF_SECTION_SYM) != 0
+ 		   && (bfd_asymbol_section (sym)->symbol->flags
+ 		       & BSF_KEEP) != 0))
+ 	{
+ 	  keep = true;
+@@ -1754,17 +1792,26 @@ filter_symbols (bfd *abfd, bfd *obfd, asymbol **osyms,
+ 	  && !(flags & BSF_KEEP)
+ 	  && is_specified_symbol (name, strip_unneeded_htab))
+ 	keep = false;
+ 
+       if (!keep
+ 	  && ((keep_file_symbols && (flags & BSF_FILE))
+-	      || is_specified_symbol (name, keep_specific_htab)))
++	      || is_specified_symbol (name, keep_specific_htab)
++	      || (aos4_elf && is_amigaos_keep_symbol (name))))
+ 	keep = true;
+ 
+       if (keep && is_strip_section (abfd, bfd_asymbol_section (sym)))
+-	keep = false;
++	{
++	  /* On AmigaOS 4, if the symbol refers to a stripped section, we
++	     still want to keep it, e.g., _SDA_BASE_.  FIXME: The section
++	     to which the symbol refers must be adjusted as well.  */
++	  if (!(aos4_elf
++		&& (is_specified_symbol (name, keep_specific_htab)
++		    || is_amigaos_keep_symbol (name))))
++	    keep = false;
++	}
+ 
+       if (keep)
+ 	{
+ 	  if (!undefined
+ 	      && (flags & (BSF_GLOBAL | BSF_WEAK))
+ 	      && (is_specified_symbol (name, localize_specific_htab)
+@@ -2765,12 +2812,20 @@ copy_object (bfd *ibfd, bfd *obfd, const bfd_arch_info_type *input_arch)
+      but testing this just adds extra code this is not really
+      necessary.  */
+   VerilogDataEndianness = ibfd->xvec->byteorder;
+ 
+   if (bfd_get_flavour (ibfd) == bfd_target_elf_flavour)
+     {
++      /* elf.library loads AmigaOS 4 files by section, and the relocations
++	 kept for it need the section headers too.  */
++      if (strip_section_headers && is_amigaos_elf (ibfd))
++	{
++	  non_fatal (_("--strip-section-headers is unsupported on `%s'"),
++		     bfd_get_archive_filename (ibfd));
++	  return false;
++	}
+       if (strip_section_headers)
+ 	{
+ 	  ibfd->flags |= BFD_NO_SECTION_HEADER;
+ 	  strip_symbols = STRIP_ALL;
+ 	  merge_notes = true;
+ 	}
+@@ -4566,13 +4621,16 @@ copy_relocations_in_section (bfd *ibfd, sec_ptr isection, bfd *obfd)
+   osection = isection->output_section;
+ 
+   /* Core files and DWO files do not need to be relocated.  */
+   if (bfd_get_format (obfd) == bfd_core
+       || strip_symbols == STRIP_NONDWO
+       || (strip_symbols == STRIP_ALL
+-	  && htab_elements (keep_specific_htab) == 0)
++	  && htab_elements (keep_specific_htab) == 0
++	  /* Preserve relocations on AmigaOS 4, where elf.library relocates
++	     executables when loading them.  */
++	  && !is_amigaos_elf (obfd))
+       || discard_relocations (ibfd, isection))
+     relsize = 0;
+   else
+     {
+       relsize = bfd_get_reloc_upper_bound (ibfd, isection);
+ 
+@@ -4618,21 +4676,41 @@ copy_relocations_in_section (bfd *ibfd, sec_ptr isection, bfd *obfd)
+       if (strip_symbols == STRIP_ALL)
+ 	{
+ 	  /* Remove relocations which are not in
+ 	     keep_strip_specific_list.  */
+ 	  arelent **w_relpp;
+ 	  long i;
++	  bool aos4_elf = is_amigaos_elf (obfd);
+ 
+ 	  for (w_relpp = relpp, i = 0; i < relcount; i++)
+ 	    /* PR 17512: file: 9e907e0c.  */
+ 	    if (relpp[i]->sym_ptr_ptr
+ 		/* PR 20096 */
+-		&& *relpp[i]->sym_ptr_ptr
+-		&& is_specified_symbol (bfd_asymbol_name (*relpp[i]->sym_ptr_ptr),
+-					keep_specific_htab))
+-	      *w_relpp++ = relpp[i];
++		&& *relpp[i]->sym_ptr_ptr)
++	      {
++		const char *name = bfd_asymbol_name (*relpp[i]->sym_ptr_ptr);
++		asection *sec = (*relpp[i]->sym_ptr_ptr)->section;
++
++		if (is_specified_symbol (name, keep_specific_htab)
++		    || (aos4_elf && is_amigaos_keep_symbol (name)))
++		  *w_relpp++ = relpp[i];
++		/* Never strip the relocations of an AmigaOS 4 file, but
++		   make them refer to the section symbol instead of the
++		   symbol that goes away.  PC-relative relocations within
++		   the same section can be dropped on request.  */
++		else if (aos4_elf
++			 && (!strip_unneeded_rel_relocs
++			     || !relpp[i]->howto->pc_relative
++			     || sec->index != osection->index))
++		  {
++		    relpp[i]->addend = (bfd_asymbol_value (*relpp[i]->sym_ptr_ptr)
++					- sec->vma + relpp[i]->addend);
++		    relpp[i]->sym_ptr_ptr = &sec->symbol;
++		    *w_relpp++ = relpp[i];
++		  }
++	      }
+ 	  relcount = w_relpp - relpp;
+ 	  *w_relpp = 0;
+ 	}
+ 
+       if (!bfd_finalize_section_relocs (obfd, osection,
+ 					relcount == 0 ? NULL : relpp,
+@@ -4994,12 +5072,15 @@ strip_main (int argc, char *argv[])
+ 	case OPTION_STRIP_DWO:
+ 	  strip_symbols = STRIP_DWO;
+ 	  break;
+ 	case OPTION_STRIP_UNNEEDED:
+ 	  strip_symbols = STRIP_UNNEEDED;
+ 	  break;
++	case OPTION_STRIP_UNNEEDED_REL_RELOCS:
++	  strip_unneeded_rel_relocs = 1;
++	  break;
+ 	case 'K':
+ 	  add_specific_symbol (optarg, keep_specific_htab);
+ 	  break;
+ 	case 'M':
+ 	  merge_notes = true;
+ 	  merge_notes_set = true;
+@@ -6309,12 +6390,16 @@ copy_main (int argc, char *argv[])
+   return 0;
+ }
+ 
+ int
+ main (int argc, char *argv[])
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+ #endif
+   setlocale (LC_CTYPE, "");
+   bindtextdomain (PACKAGE, LOCALEDIR);
+   textdomain (PACKAGE);
+diff --git a/binutils/objdump.c b/binutils/objdump.c
+index 944b81b17e0419cb2638718095773c95812ea091..30e154a88c2c1dd239b799880daeb014b23132d9 100644
+--- a/binutils/objdump.c
++++ b/binutils/objdump.c
+@@ -6073,12 +6073,16 @@ display_file (char *filename, char *target)
+   bfd_close (file);
+ }
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int c;
+   char *target = default_target;
+   bool seenflag = false;
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+diff --git a/binutils/readelf.c b/binutils/readelf.c
+index 1f7a90e7ee3ecc91e0df58bef2d4a84d4ef0ddf3..100fbc0eeae24e9c3f9d4fbae3438147d44cad39 100644
+--- a/binutils/readelf.c
++++ b/binutils/readelf.c
+@@ -95,12 +95,13 @@
+ 
+ #define RELOC_MACROS_GEN_FUNC
+ 
+ #include "elf/aarch64.h"
+ #include "elf/alpha.h"
+ #include "elf/amdgpu.h"
++#include "elf/amigaos.h"
+ #include "elf/arc.h"
+ #include "elf/arm.h"
+ #include "elf/avr.h"
+ #include "elf/bfin.h"
+ #include "elf/cr16.h"
+ #include "elf/cris.h"
+@@ -3445,12 +3446,22 @@ get_dynamic_type (Filedata * filedata, unsigned long type)
+ 	    case EM_PARISC:
+ 	      result = get_parisc_dynamic_type (type);
+ 	      break;
+ 	    case EM_IA_64:
+ 	      result = get_ia64_dynamic_type (type);
+ 	      break;
++	    case EM_PPC:
++	      /* AmigaOS 4 marks its dynamic objects with this tag.  */
++	      if (type == DT_AMIGAOS_DYNVERSION
++		  && (filedata->file_header.e_ident[EI_OSABI]
++		      != ELFOSABI_SOLARIS))
++		{
++		  result = "AMIGAOS_DYNVERSION";
++		  break;
++		}
++	      /* Fall through.  */
+ 	    default:
+ 	      if (filedata->file_header.e_ident[EI_OSABI] == ELFOSABI_SOLARIS)
+ 		result = get_solaris_dynamic_type (type);
+ 	      else
+ 		result = NULL;
+ 	      break;
+@@ -25581,12 +25592,16 @@ db_task_printsym (unsigned int addr)
+ }
+ #endif
+ 
+ int
+ main (int argc, char ** argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int err;
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+ #endif
+   setlocale (LC_CTYPE, "");
+diff --git a/binutils/size.c b/binutils/size.c
+index d189c5dbe62c65c91646eec4696a36649c6e33d5..37811f105a73461f0b9ba175d4b86b578021cb34 100644
+--- a/binutils/size.c
++++ b/binutils/size.c
+@@ -129,12 +129,16 @@ static struct option long_options[] =
+ 
+ int main (int, char **);
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int temp;
+   int c;
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+ #endif
+diff --git a/binutils/strings.c b/binutils/strings.c
+index 0d220c7f79c2c3cd1244318f495834ecd5dff0e5..60a1f41724fc08331bc57ebd95cb4f0aca336ba1 100644
+--- a/binutils/strings.c
++++ b/binutils/strings.c
+@@ -196,12 +196,16 @@ set_string_min (const char * arg)
+      string lengths, even if technically they will work ?  */
+ }
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   int optc;
+   int exit_status = 0;
+   bool files_given = false;
+   int numeric_opt = 0;
+ 
+   setlocale (LC_ALL, "");
+diff --git a/binutils/testsuite/lib/binutils-common.exp b/binutils/testsuite/lib/binutils-common.exp
+index 48c6f46bd1cdaa965390b5810afbe33675bf0ac7..d2a7f3da5f4d8f9dbbeeabfc573cf494563b4029 100644
+--- a/binutils/testsuite/lib/binutils-common.exp
++++ b/binutils/testsuite/lib/binutils-common.exp
+@@ -28,13 +28,14 @@ proc is_elf_format {} {
+     }
+ # vxworks (and windiss) excluded due to number of ELF tests that need
+ # modifying to pass on those targets.
+ #	 && ![istarget *-*-vxworks*]
+ #	 && ![istarget *-*-windiss*]
+ 
+-    if {    ![istarget *-*-chorus*]
++    if {    ![istarget powerpc*-*-amigaos*]
++	 && ![istarget *-*-chorus*]
+ 	 && ![istarget *-*-eabi*]
+ 	 && ![istarget *-*-*elf*]
+ 	 && ![istarget *-*-*freebsd*]
+ 	 && ![istarget *-*-fuchsia*]
+ 	 && ![istarget *-*-gnu*]
+ 	 && ![istarget *-*-haiku*]
+diff --git a/binutils/version.c b/binutils/version.c
+index 378c96ab9247a6e6201cc1a8c1b81894a028b0f4..2dc853cea920c8fae421bedb820f820a108ca287 100644
+--- a/binutils/version.c
++++ b/binutils/version.c
+@@ -33,8 +33,21 @@ print_version (const char *name)
+   printf ("GNU %s %s\n", name, BFD_VERSION_STRING);
+   printf (_("Copyright (C) 2026 Free Software Foundation, Inc.\n"));
+   printf (_("\
+ This program is free software; you may redistribute it under the terms of\n\
+ the GNU General Public License version 3 or (at your option) any later version.\n\
+ This program has absolutely no warranty.\n"));
++
++#if defined(__amigaos4__)
++# if defined(__NEWLIB__)
++  printf (_("AmigaOS native (ppc-amigaos,newlib).\n"));
++# elif defined(__CLIB4__)
++  printf (_("AmigaOS native (ppc-amigaos,clib4).\n"));
++# elif defined(__CLIB2__)
++  printf (_("AmigaOS native (ppc-amigaos,clib2).\n"));
++# else
++  printf (_("AmigaOS native (ppc-amigaos,unknown).\n"));
++# endif
++#endif
++
+   exit (0);
+ }
+diff --git a/elfcpp/powerpc.h b/elfcpp/powerpc.h
+index fd1eebda4cb5798ec7316550604bf470f78c8642..1530b6b0d89713a813072ca3bf1aed16ccfc9956 100644
+--- a/elfcpp/powerpc.h
++++ b/elfcpp/powerpc.h
+@@ -208,12 +208,18 @@ enum
+   R_PPC64_DTPREL34 = 147,
+   R_PPC64_GOT_TLSGD_PCREL34 = 148,
+   R_PPC64_GOT_TLSLD_PCREL34 = 149,
+   R_PPC64_GOT_TPREL_PCREL34 = 150,
+   R_PPC64_GOT_DTPREL_PCREL34 = 151,
+ 
++  /* ML: TODO: AmigaOS ELF base relative addressing data secion via r2 relocation (compile option -mbaserel)*/
++  R_PPC_AMIGAOS_BREL = 210,
++  R_PPC_AMIGAOS_BREL_LO = 211,
++  R_PPC_AMIGAOS_BREL_HI = 212,
++  R_PPC_AMIGAOS_BREL_HA = 213,
++
+   R_PPC_VLE_REL8 = 216,
+   R_PPC_VLE_REL15 = 217,
+   R_PPC_VLE_REL24 = 218,
+   R_PPC_VLE_LO16A = 219,
+   R_PPC_VLE_LO16D = 220,
+   R_PPC_VLE_HI16A = 221,
+diff --git a/gas/Makefile.am b/gas/Makefile.am
+index 9f90a1de50ea514e2ba9796e046e08397b7304b6..793e400cadcea1a5cd52f6c1d4342d89843cad79 100644
+--- a/gas/Makefile.am
++++ b/gas/Makefile.am
+@@ -324,12 +324,13 @@ OBJ_FORMAT_HFILES = \
+ 
+ # Emulation header files in config
+ 
+ TARG_ENV_HFILES = \
+ 	config/te-386bsd.h \
+ 	config/te-aix5.h \
++	config/te-amigaos.h \
+ 	config/te-armeabi.h \
+ 	config/te-armfbsdeabi.h \
+ 	config/te-armfbsdvfp.h \
+ 	config/te-armlinuxeabi.h \
+ 	config/te-csky_abiv1.h \
+ 	config/te-csky_abiv1_linux.h \
+diff --git a/gas/Makefile.in b/gas/Makefile.in
+index b2bb505cc698a87fc839185d575f4d7296dc63fe..d80984180480f20ed63584ddbc9ac94420367e39 100644
+--- a/gas/Makefile.in
++++ b/gas/Makefile.in
+@@ -826,12 +826,13 @@ OBJ_FORMAT_HFILES = \
+ 
+ 
+ # Emulation header files in config
+ TARG_ENV_HFILES = \
+ 	config/te-386bsd.h \
+ 	config/te-aix5.h \
++	config/te-amigaos.h \
+ 	config/te-armeabi.h \
+ 	config/te-armfbsdeabi.h \
+ 	config/te-armfbsdvfp.h \
+ 	config/te-armlinuxeabi.h \
+ 	config/te-csky_abiv1.h \
+ 	config/te-csky_abiv1_linux.h \
+diff --git a/gas/as.c b/gas/as.c
+index b652e81286c89ee0274a3bcf02cf4cf1c6284bca..a52e242d309d4755f17de143255030c266f2ad1f 100644
+--- a/gas/as.c
++++ b/gas/as.c
+@@ -1465,12 +1465,16 @@ gas_init (void)
+   expr_section = subseg_new ("*GAS `expr' section*", 0);
+ }
+ 
+ int
+ main (int argc, char ** argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+ #ifndef NO_LISTING
+   char ** argv_orig = argv;
+ #endif
+   struct stat sob;
+ 
+   gas_early_init (&argc, &argv);
+diff --git a/gas/config/tc-ppc.c b/gas/config/tc-ppc.c
+index b82ba2eaebdd2d67585d7b11ea46497c0daf3873..5daec301007a72c0a8470142f34e3ee2c97d4e01 100644
+--- a/gas/config/tc-ppc.c
++++ b/gas/config/tc-ppc.c
+@@ -1151,13 +1151,14 @@ md_parse_option (int c, const char *arg)
+ #endif
+ 
+       /* a64 and a32 determine whether to use XCOFF64 or XCOFF32.  */
+     case 'a':
+       if (strcmp (arg, "64") == 0)
+ 	{
+-#ifdef BFD64
++	  /* AmigaOS 4 objects are always elf32-powerpc-amigaos.  */
++#if defined (BFD64) && !defined (TE_AMIGAOS)
+ 	  ppc_obj64 = 1;
+ 	  if (ppc_cpu & PPC_OPCODE_VLE)
+ 	    as_bad (_("the use of -mvle requires -a32."));
+ #else
+ 	  as_fatal (_("%s unsupported"), "-a64");
+ #endif
+@@ -1518,20 +1519,24 @@ ppc_target_format (void)
+ #  else
+   return (ppc_obj64 ? "aixcoff64-rs6000" : "aixcoff-rs6000");
+ #  endif
+ #endif
+ #endif
+ #ifdef OBJ_ELF
+-# ifdef TE_FreeBSD
++# ifdef TE_AMIGAOS
++  return "elf32-powerpc-amigaos";
++# else
++#  ifdef TE_FreeBSD
+   return (ppc_obj64 ? "elf64-powerpc-freebsd" : "elf32-powerpc-freebsd");
+-# elif defined (TE_VXWORKS)
++#  elif defined (TE_VXWORKS)
+   return "elf32-powerpc-vxworks";
+-# else
++#  else
+   return (target_big_endian
+ 	  ? (ppc_obj64 ? "elf64-powerpc" : "elf32-powerpc")
+ 	  : (ppc_obj64 ? "elf64-powerpcle" : "elf32-powerpcle"));
++#  endif
+ # endif
+ #endif
+ }
+ 
+ /* Validate one entry in powerpc_opcodes[] or vle_opcodes[].
+    Return TRUE if there's a problem, otherwise FALSE.  */
+@@ -2084,12 +2089,18 @@ ppc_elf_suffix (char **str_p, expressionS *exp_p)
+ 
+ #define MAP(str, reloc)   { str, sizeof (str) - 1, 1, 1, reloc }
+ #define MAP32(str, reloc) { str, sizeof (str) - 1, 1, 0, reloc }
+ #define MAP64(str, reloc) { str, sizeof (str) - 1, 0, 1, reloc }
+ 
+   static const struct map_bfd mapping[] = {
++#ifdef TE_AMIGAOS
++    MAP ("brel",		BFD_RELOC_PPC_AMIGAOS_BREL),
++    MAP ("brel@l",		BFD_RELOC_PPC_AMIGAOS_BREL_LO),
++    MAP ("brel@h",		BFD_RELOC_PPC_AMIGAOS_BREL_HI),
++    MAP ("brel@ha",		BFD_RELOC_PPC_AMIGAOS_BREL_HA),
++#endif
+     MAP ("l",			BFD_RELOC_LO16),
+     MAP ("h",			BFD_RELOC_HI16),
+     MAP ("ha",			BFD_RELOC_HI16_S),
+     MAP ("brtaken",		BFD_RELOC_PPC_B16_BRTAKEN),
+     MAP ("brntaken",		BFD_RELOC_PPC_B16_BRNTAKEN),
+     MAP ("got",			BFD_RELOC_16_GOTOFF),
+@@ -3083,12 +3094,17 @@ fixup_size (bfd_reloc_code_real_type reloc, bool *pc_relative)
+     case BFD_RELOC_PPC_TOC16_HI:
+     case BFD_RELOC_PPC_TOC16_LO:
+     case BFD_RELOC_PPC_TPREL16:
+     case BFD_RELOC_PPC_TPREL16_HA:
+     case BFD_RELOC_PPC_TPREL16_HI:
+     case BFD_RELOC_PPC_TPREL16_LO:
++#ifdef TE_AMIGAOS
++    case BFD_RELOC_PPC_AMIGAOS_BREL_LO:
++    case BFD_RELOC_PPC_AMIGAOS_BREL_HI:
++    case BFD_RELOC_PPC_AMIGAOS_BREL_HA:
++#endif
+       size = 2;
+       break;
+ 
+     case BFD_RELOC_16_PCREL:
+     case BFD_RELOC_HI16_PCREL:
+     case BFD_RELOC_HI16_S_PCREL:
+@@ -3147,12 +3163,15 @@ fixup_size (bfd_reloc_code_real_type reloc, bool *pc_relative)
+     case BFD_RELOC_PPC_VLE_SDAREL_HI16A:
+     case BFD_RELOC_PPC_VLE_SDAREL_HI16D:
+     case BFD_RELOC_PPC_VLE_SDAREL_LO16A:
+     case BFD_RELOC_PPC_VLE_SDAREL_LO16D:
+     case BFD_RELOC_PPC64_TLS_PCREL:
+     case BFD_RELOC_RVA:
++#ifdef TE_AMIGAOS
++    case BFD_RELOC_PPC_AMIGAOS_BREL:
++#endif
+       size = 4;
+       break;
+ 
+     case BFD_RELOC_24_PLT_PCREL:
+     case BFD_RELOC_32_PCREL:
+     case BFD_RELOC_32_PLT_PCREL:
+@@ -7521,12 +7540,18 @@ md_apply_fix (fixS *fixP, valueT *valP, segT seg)
+ 	case BFD_RELOC_PPC64_HIGHER_S:
+ 	case BFD_RELOC_PPC64_HIGHEST:
+ 	case BFD_RELOC_PPC64_HIGHEST_S:
+ 	case BFD_RELOC_PPC64_ADDR16_HIGH:
+ 	case BFD_RELOC_PPC64_ADDR16_HIGHA:
+ 	case BFD_RELOC_PPC64_ADDR64_LOCAL:
++#ifdef TE_AMIGAOS
++	case BFD_RELOC_PPC_AMIGAOS_BREL:
++	case BFD_RELOC_PPC_AMIGAOS_BREL_HI:
++	case BFD_RELOC_PPC_AMIGAOS_BREL_LO:
++	case BFD_RELOC_PPC_AMIGAOS_BREL_HA:
++#endif
+ 	  break;
+ 
+ 	case BFD_RELOC_PPC_DTPMOD:
+ 	case BFD_RELOC_PPC_TPREL:
+ 	case BFD_RELOC_PPC_DTPREL:
+ 	  S_SET_THREAD_LOCAL (fixP->fx_addsy);
+diff --git a/gas/config/te-amigaos.h b/gas/config/te-amigaos.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bd15a3d19b3f383e6756d6e307bd10dc4dcfb6f
+--- /dev/null
++++ b/gas/config/te-amigaos.h
+@@ -0,0 +1,14 @@
++/*
++ * te-amigaos.h -- Amiga target environment declarations.
++ */
++
++#define TE_AMIGAOS 1
++
++#define LOCAL_LABELS_DOLLAR 1
++#define LOCAL_LABELS_FB 1
++
++#ifdef OBJ_HEADER
++#include OBJ_HEADER
++#else
++#include "obj-format.h"
++#endif
+diff --git a/gas/configure.tgt b/gas/configure.tgt
+index 7a5645fd9aee982659a7aed02ce21d3a6c220f24..13d59a165b5c3ef6cb97d79c721892aae0184f3a 100644
+--- a/gas/configure.tgt
++++ b/gas/configure.tgt
+@@ -361,12 +361,13 @@ case ${generic_target} in
+   ppc-*-aix5.[01])			fmt=coff em=aix5 ;;
+   ppc-*-aix[5-9].*)			fmt=coff em=aix5 ;;
+   ppc-*-aix*)				fmt=coff em=aix ;;
+   ppc-*-beos*)				fmt=coff ;;
+   ppc-*-*n*bsd* | ppc-*-elf*)		fmt=elf ;;
+   ppc-*-eabi* | ppc-*-sysv4*)		fmt=elf ;;
++  ppc-*-amigaos*)         	fmt=elf em=amigaos;;
+   ppc-*-haiku*)				fmt=elf em=haiku ;;
+   ppc-*-linux-*)			fmt=elf em=linux ;;
+   ppc-*-macos*)				fmt=coff em=macos ;;
+   ppc-*-nto*)				fmt=elf ;;
+   ppc-*-kaos*)				fmt=elf ;;
+ 
+diff --git a/gas/testsuite/gas/ppc/amigaos-brel.d b/gas/testsuite/gas/ppc/amigaos-brel.d
+new file mode 100644
+index 0000000000000000000000000000000000000000..46845079c4b2fedb8d30aa85b0143097b4297958
+--- /dev/null
++++ b/gas/testsuite/gas/ppc/amigaos-brel.d
+@@ -0,0 +1,22 @@
++#objdump: -r -s -j .text -j .data
++#name: AmigaOS base-relative relocations
++
++.*:     file format elf32-powerpc-amigaos
++
++RELOCATION RECORDS FOR \[\.text\]:
++OFFSET   TYPE              VALUE
++0+02 R_PPC_AMIGAOS_BREL_HA  \.sdata
++0+06 R_PPC_AMIGAOS_BREL_LO  \.sdata
++0+0a R_PPC_AMIGAOS_BREL_LO  \.sdata\+0x0+04
++0+0e R_PPC_AMIGAOS_BREL_HI  \.sdata\+0x0+08
++
++
++RELOCATION RECORDS FOR \[\.data\]:
++OFFSET   TYPE              VALUE
++0+00 R_PPC_AMIGAOS_BREL  \.sdata\+0x0+08
++
++
++Contents of section \.text:
++ 0000 3c600000 38630000 80820000 3ca00000  .*
++Contents of section \.data:
++ 0000 00000000                             .*
+diff --git a/gas/testsuite/gas/ppc/amigaos-brel.s b/gas/testsuite/gas/ppc/amigaos-brel.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3fcd6465cec0f54c5580a82c97147e09387cfbf
+--- /dev/null
++++ b/gas/testsuite/gas/ppc/amigaos-brel.s
+@@ -0,0 +1,12 @@
++# AmigaOS 4 base-relative relocations, relative to .data in r2.
++	.text
++	lis 3, x@brel@ha
++	addi 3, 3, x@brel@l
++	lwz 4, (x+4)@brel@l(2)
++	lis 5, (x+8)@brel@h
++
++	.data
++	.long (x+8)@brel
++
++	.section .sdata,"aw"
++x:	.long 0, 0, 0
+diff --git a/gas/testsuite/gas/ppc/ppc.exp b/gas/testsuite/gas/ppc/ppc.exp
+index 70129b65e52980ce0cd62668993ff3a05a4f139e..b2f65dad11880fc7d1302afba04d3e770ecdb951 100644
+--- a/gas/testsuite/gas/ppc/ppc.exp
++++ b/gas/testsuite/gas/ppc/ppc.exp
+@@ -69,12 +69,16 @@ if { [istarget powerpc64*-*-*] || [istarget *-*-elf64*]} then {
+ } else {
+     run_dump_test "astest"
+     run_dump_test "astest2"
+     run_dump_test "test1elf32"
+ }
+ 
++if { [istarget powerpc*-*-amigaos*] } then {
++    run_dump_test "amigaos-brel"
++}
++
+ run_dump_test "common"
+ run_dump_test "476"
+ run_dump_test "a2"
+ run_dump_test "be"
+ run_dump_test "le_error"
+ run_dump_test "pr21303"
+diff --git a/include/elf/amigaos.h b/include/elf/amigaos.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cbcd490a300f0248aecf2ca6d50865181a3c1f0
+--- /dev/null
++++ b/include/elf/amigaos.h
+@@ -0,0 +1,27 @@
++/* AmigaOS ELF support for BFD.
++   Copyright 2001 Free Software Foundation, Inc.
++
++This file is part of BFD, the Binary File Descriptor library.
++
++This program is free software; you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation; either version 2 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++
++You should have received a copy of the GNU General Public License
++along with this program; if not, write to the Free Software Foundation, Inc.,
++51 Franklin Street - Fifth Floor, Boston, MA 02110-1301, USA.  */
++
++#ifndef _ELF_AMIGAOS_H
++#define _ELF_AMIGAOS_H
++
++#include "elf/common.h"
++
++#define DT_AMIGAOS_DYNVERSION	(DT_LOOS + 1)
++
++#endif /* _ELF_AMIGAOS_H */
+diff --git a/include/elf/ppc.h b/include/elf/ppc.h
+index 6da1442517ef27a888e11498e9b8df6a2761a620..719daa406e12c47027d7a0c32a126363434667a9 100644
+--- a/include/elf/ppc.h
++++ b/include/elf/ppc.h
+@@ -135,12 +135,18 @@ START_RELOC_NUMBERS (elf_ppc_reloc_type)
+   RELOC_NUMBER (R_PPC_EMB_RELSDA,	116)
+ 
+ /* Marker reloc for inline plt call insns.  */
+   RELOC_NUMBER (R_PPC_PLTSEQ,		119)
+   RELOC_NUMBER (R_PPC_PLTCALL,		120)
+ 
++/* AmigaOS4 relocs */
++  RELOC_NUMBER (R_PPC_AMIGAOS_BREL,	210)
++  RELOC_NUMBER (R_PPC_AMIGAOS_BREL_LO,	211)
++  RELOC_NUMBER (R_PPC_AMIGAOS_BREL_HI,  212)
++  RELOC_NUMBER (R_PPC_AMIGAOS_BREL_HA,  213)
++
+ /* PowerPC VLE relocations.  */
+   RELOC_NUMBER (R_PPC_VLE_REL8,		216)
+   RELOC_NUMBER (R_PPC_VLE_REL15,	217)
+   RELOC_NUMBER (R_PPC_VLE_REL24,	218)
+   RELOC_NUMBER (R_PPC_VLE_LO16A,	219)
+   RELOC_NUMBER (R_PPC_VLE_LO16D,	220)
+diff --git a/include/filenames.h b/include/filenames.h
+index 74dc8841e605854553603e8aa3af431af225a82f..970c9594cbbba079883f49f85b17c917fdeeb1f6 100644
+--- a/include/filenames.h
++++ b/include/filenames.h
+@@ -25,12 +25,16 @@ Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston, MA 02110-1301, USA.
+ 
+ #ifndef FILENAMES_H
+ #define FILENAMES_H
+ 
+ #include "hashtab.h" /* for hashval_t */
+ 
++#if defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#include <string.h>
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ #if defined(__MSDOS__) || (defined(_WIN32) && ! defined(__CYGWIN__)) || \
+     defined(__OS2__)
+@@ -40,12 +44,22 @@ extern "C" {
+ #  ifndef HAVE_CASE_INSENSITIVE_FILE_SYSTEM
+ #    define HAVE_CASE_INSENSITIVE_FILE_SYSTEM 1
+ #  endif
+ #  define HAS_DRIVE_SPEC(f) HAS_DOS_DRIVE_SPEC (f)
+ #  define IS_DIR_SEPARATOR(c) IS_DOS_DIR_SEPARATOR (c)
+ #  define IS_ABSOLUTE_PATH(f) IS_DOS_ABSOLUTE_PATH (f)
++#elif defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#  ifndef HAVE_AMIGA_BASED_FILE_SYSTEM
++#    define HAVE_AMIGA_BASED_FILE_SYSTEM 1
++#  endif
++#  ifndef HAVE_CASE_INSENSITIVE_FILE_SYSTEM
++#    define HAVE_CASE_INSENSITIVE_FILE_SYSTEM 1
++#  endif
++#  define HAS_DRIVE_SPEC(f) HAS_AMIGOS_DRIVE_SPEC (f)
++#  define IS_DIR_SEPARATOR(c) IS_AMIGOS_DIR_SEPARATOR (c)
++#  define IS_ABSOLUTE_PATH(f) IS_AMIGOS_ABSOLUTE_PATH (f)
+ #else /* not DOSish */
+ #  if defined(__APPLE__)
+ #    ifndef HAVE_CASE_INSENSITIVE_FILE_SYSTEM
+ #      define HAVE_CASE_INSENSITIVE_FILE_SYSTEM 1
+ #    endif
+ #  endif /* __APPLE__ */
+@@ -60,18 +74,28 @@ extern "C" {
+ 
+ #define HAS_DRIVE_SPEC_1(dos_based, f)			\
+   ((f)[0] && ((f)[1] == ':') && (dos_based))
+ 
+ /* Remove the drive spec from F, assuming HAS_DRIVE_SPEC (f).
+    The result is a pointer to the remainder of F.  */
++#if defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#define STRIP_DRIVE_SPEC(f)	(strchr ((f), ':') + 1)
++#else
+ #define STRIP_DRIVE_SPEC(f)	((f) + 2)
++#endif
+ 
+ #define IS_DOS_DIR_SEPARATOR(c) IS_DIR_SEPARATOR_1 (1, c)
+ #define IS_DOS_ABSOLUTE_PATH(f) IS_ABSOLUTE_PATH_1 (1, f)
+ #define HAS_DOS_DRIVE_SPEC(f) HAS_DRIVE_SPEC_1 (1, f)
+ 
++#if defined(__amigaos4__) && defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++#define IS_AMIGOS_DIR_SEPARATOR(c) ((c) == '/' || (c) == ':')
++#define IS_AMIGOS_ABSOLUTE_PATH(f) HAS_AMIGOS_DRIVE_SPEC(f)
++#define HAS_AMIGOS_DRIVE_SPEC(f) (strchr ((f), ':') != NULL )
++#endif
++
+ #define IS_UNIX_DIR_SEPARATOR(c) IS_DIR_SEPARATOR_1 (0, c)
+ #define IS_UNIX_ABSOLUTE_PATH(f) IS_ABSOLUTE_PATH_1 (0, f)
+ 
+ /* Note that when DOS_BASED is true, IS_ABSOLUTE_PATH accepts d:foo as
+    well, although it is only semi-absolute.  This is because the users
+    of IS_ABSOLUTE_PATH want to know whether to prepend the current
+diff --git a/include/libiberty.h b/include/libiberty.h
+index bdb491b9b373a1a35f5d9a02b99b88d5127bb7cc..881b3f84747e674441cd2974d213412d2135266f 100644
+--- a/include/libiberty.h
++++ b/include/libiberty.h
+@@ -129,12 +129,17 @@ extern const char *lbasename (const char *) ATTRIBUTE_RETURNS_NONNULL ATTRIBUTE_
+ 
+ /* Same, but assumes DOS semantics (drive name, backslash is also a
+    dir separator) regardless of host.  */
+ 
+ extern const char *dos_lbasename (const char *) ATTRIBUTE_RETURNS_NONNULL ATTRIBUTE_NONNULL(1);
+ 
++/* Same, but assumes AMIGA semantics (drive name, slash is also a
++   dir separator) regardless of host.  */
++
++extern const char *amiga_lbasename (const char *) ATTRIBUTE_RETURNS_NONNULL ATTRIBUTE_NONNULL(1);
++
+ /* Same, but assumes Unix semantics (absolute paths always start with
+    a slash, only forward slash is accepted as dir separator)
+    regardless of host.  */
+ 
+ extern const char *unix_lbasename (const char *) ATTRIBUTE_RETURNS_NONNULL ATTRIBUTE_NONNULL(1);
+ 
+diff --git a/ld/Makefile.am b/ld/Makefile.am
+index 3ae3d7f14f62a33dccee05d24d9d8346bf49f2f4..07398155f77f9bd00e64a3d3e90fedf4a5bda4ae 100644
+--- a/ld/Makefile.am
++++ b/ld/Makefile.am
+@@ -156,12 +156,13 @@ ALL_EMULATION_SOURCES = \
+ 	eaix5ppc.c \
+ 	eaix5rs6.c \
+ 	eaixppc.c \
+ 	eaixrs6.c \
+ 	ealpha.c \
+ 	ealphavms.c \
++	eamigaos.c \
+ 	earcelf.c \
+ 	earclinux.c \
+ 	earclinux_nps.c \
+ 	earcv2elf.c \
+ 	earcv2elfx.c \
+ 	earm_wince_pe.c \
+diff --git a/ld/Makefile.in b/ld/Makefile.in
+index d879f04a17c70f540ffa577ce11da652df30d809..cf38c7eaa08f4516d7442a7b53737d8f7aa4456d 100644
+--- a/ld/Makefile.in
++++ b/ld/Makefile.in
+@@ -671,12 +671,13 @@ ALL_EMULATION_SOURCES = \
+ 	eaix5ppc.c \
+ 	eaix5rs6.c \
+ 	eaixppc.c \
+ 	eaixrs6.c \
+ 	ealpha.c \
+ 	ealphavms.c \
++	eamigaos.c \
+ 	earcelf.c \
+ 	earclinux.c \
+ 	earclinux_nps.c \
+ 	earcv2elf.c \
+ 	earcv2elfx.c \
+ 	earm_wince_pe.c \
+@@ -1280,12 +1281,13 @@ distclean-compile:
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/eaix5ppc.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/eaix5rs6.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/eaixppc.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/eaixrs6.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ealpha.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ealphavms.Po@am__quote@
++@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/eamigaos.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earcelf.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earclinux.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earclinux_nps.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earcv2elf.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earcv2elfx.Po@am__quote@
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/earm64pe.Po@am__quote@
+diff --git a/ld/configure.tgt b/ld/configure.tgt
+index 60b62e69c0823da23f80a596d8d031144551a026..5c0046d08bedb1fe24bafc56589da4fd79e2855d 100644
+--- a/ld/configure.tgt
++++ b/ld/configure.tgt
+@@ -649,12 +649,16 @@ pdp11-*-*)		targ_emul=pdp11
+ pjl*-*-*)		targ_emul=pjlelf
+ 			targ_extra_emuls="elf_i386"
+ 			;;
+ pj*-*-*)		targ_emul=pjelf
+ 			targ_extra_ofiles=ldelfgen.o
+ 			;;
++powerpc-*-amigaos*)
++			targ_emul=amigaos
++			targ_extra_emuls=elf32ppc
++			;;
+ powerpc-*-freebsd* | powerpc-*-kfreebsd*-gnu)
+ 			targ_emul=elf32ppc_fbsd
+ 			targ_extra_emuls=elf32ppcsim
+ 			targ_extra_libpath=elf32ppc
+ 			tdir_elf32ppcsim=`echo ${targ_alias} | sed -e 's/ppc/ppcsim/'`
+ 			;;
+@@ -1070,12 +1074,16 @@ i[03-9x]86-*-cygwin* | x86_64-*-cygwin*)
+ *-*-linux*)
+   ;;
+ 
+ *-*-netbsd*)
+   ;;
+ 
++powerpc-*-amigaos*)
++  NATIVE_LIB_DIRS='/gcc/local/lib /gcc/lib'
++  ;;
++
+ alpha*-*-*)
+   NATIVE_LIB_DIRS='/usr/local/lib /usr/ccs/lib /lib /usr/lib'
+   ;;
+ 
+ esac
+ 
+diff --git a/ld/emulparams/amigaos.sh b/ld/emulparams/amigaos.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d1f36cc01d65fcd9a96baa232ec44495d246995
+--- /dev/null
++++ b/ld/emulparams/amigaos.sh
+@@ -0,0 +1,43 @@
++. ${srcdir}/emulparams/elf32ppccommon.sh
++. ${srcdir}/emulparams/plt_unwind.sh
++
++TEMPLATE_NAME=elf
++EXTRA_EM_FILE=ppc32elf
++SCRIPT_NAME=elf
++OUTPUT_FORMAT="elf32-powerpc-amigaos"
++MAXPAGESIZE="CONSTANT (MAXPAGESIZE)"
++COMMONPAGESIZE="CONSTANT (COMMONPAGESIZE)"
++# Move .data to a new page by address alone.  ALIGN by itself would also pad
++# the file up to the next 64 KiB boundary, for nothing: elf.library allocates
++# each segment on its own.
++DATA_SEGMENT_ALIGN="ALIGN(${SEGMENT_SIZE}) + (. & (${MAXPAGESIZE} - 1))"
++ALIGNMENT=16
++ARCH=powerpc
++MACHINE=
++GENERATE_SHLIB_SCRIPT=yes
++TEXT_START_ADDR=0x01000000
++SHLIB_TEXT_START_ADDR=0x10000000
++unset WRITABLE_RODATA
++# -mbaserel code addresses its data relative to _DATA_BASE_, which the
++# startup code loads into r2.  elf.library resolves _DATA_BASE_ to 0 when
++# .data is empty, so keep a word there.
++DATA_START_SYMBOLS="_DATA_BASE_ = .; LONG (0);"
++SDATA_START_SYMBOLS="_SDA_BASE_ = . + 0x8000;"
++DATA_GOT=
++SDATA_GOT=
++TEXT_PLT=yes
++# elf.library fills in .plt, which takes no space in the file, when it
++# loads the program.  Put it at the end of the code, where a section
++# without contents can go, on pages of its own.
++PLT_AFTER_TEXT=" "
++SEPARATE_GOTPLT=0
++unset BSS_PLT
++unset DATA_PLT
++GOT=".got          ${RELOCATING-0} : SPECIAL { *(.got) }"
++PLT="${RELOCATING+. = ALIGN(4096);}
++  .plt          ${RELOCATING-0} :  { *(.plt) }
++  ${RELOCATING+. = ALIGN(4096);}"
++# GOTPLT="${PLT}"
++OTHER_TEXT_SECTIONS="*(.glink)"
++ENABLE_INITFINI_ARRAY=no
++DYNAMIC_LINK=false
+diff --git a/ld/ldctor.c b/ld/ldctor.c
+index 9782bbacf11d5e0fb49435de45bc27795362b03e..b76be23bf1f8a4065045a94f21f36c667084a7a4 100644
+--- a/ld/ldctor.c
++++ b/ld/ldctor.c
+@@ -30,12 +30,13 @@
+ #include "ldexp.h"
+ #include "ldlang.h"
+ #include "ldmisc.h"
+ #include <ldgram.h>
+ #include "ldmain.h"
+ #include "ldctor.h"
++#include "elf-bfd.h"
+ 
+ /* The list of statements needed to handle constructors.  These are
+    invoked by the command CONSTRUCTORS in the linker script.  */
+ lang_statement_list_type constructor_list;
+ 
+ /* Whether the constructors should be sorted.  Note that this is
+@@ -251,17 +252,22 @@ ldctor_build_sets (void)
+   for (p = sets; p != NULL; p = p->next)
+     {
+       struct set_element *e;
+       reloc_howto_type *howto;
+       int reloc_size, size;
+ 
+-      /* If the symbol is defined, we may have been invoked from
+-	 collect, and the sets may already have been built, so we do
+-	 not do anything.  */
+-      if (p->h->type == bfd_link_hash_defined
+-	  || p->h->type == bfd_link_hash_defweak)
++      bool amigaos_elf = (bfd_get_flavour (link_info.output_bfd)
++		      == bfd_target_elf_flavour
++		      && (get_elf_backend_data (link_info.output_bfd)->target_os
++			  == is_amigaos));
++
++      /* A set defined by collect is already complete.  The AmigaOS
++	 libraries also define the symbols for sets we still need to build.  */
++      if (!amigaos_elf
++	  && (p->h->type == bfd_link_hash_defined
++	      || p->h->type == bfd_link_hash_defweak))
+ 	continue;
+ 
+       /* For each set we build:
+ 	   set:
+ 	     .long number_of_elements
+ 	     .long element0
+@@ -354,21 +360,25 @@ ldctor_build_sets (void)
+ 		  len = 0;
+ 		}
+ 	      print_spaces (20 - len);
+ 
+ 	      if (e->name != NULL)
+ 		minfo ("%pT\n", e->name);
+-	      else
++	      else if (e->section->owner)
+ 		minfo ("%G\n", e->section->owner, e->section, e->value);
++	      else
++		minfo ("%s\n", "** ABS **");
+ 	    }
+ 
+ 	  /* Need SEC_KEEP for --gc-sections.  */
+ 	  if (!bfd_is_abs_section (e->section))
+ 	    e->section->flags |= SEC_KEEP;
+ 
+-	  if (bfd_link_relocatable (&link_info))
++	  /* AmigaOS relocates constructors at load time.  */
++	  if (bfd_link_relocatable (&link_info)
++	      || (amigaos_elf && !bfd_is_abs_section (e->section)))
+ 	    lang_add_reloc (p->reloc, howto, e->section, e->name,
+ 			    exp_intop (e->value));
+ 	  else
+ 	    lang_add_data (size, exp_relop (e->section, e->value));
+ 	}
+ 
+diff --git a/ld/ldlang.c b/ld/ldlang.c
+index b04ba113aaa47a4ddfae0a1095ace80ed1d9f4f5..706b2e66b4fc0c49dbf57b1ebf9d0b610cb7849f 100644
+--- a/ld/ldlang.c
++++ b/ld/ldlang.c
+@@ -4237,12 +4237,19 @@ typedef struct bfd_sym_chain ldlang_undef_chain_list_type;
+ 
+ #define ldlang_undef_chain_list_head entry_symbol.next
+ 
+ void
+ ldlang_add_undef (const char *const name, bool cmdline ATTRIBUTE_UNUSED)
+ {
++  /* The AmigaOS 4 compiler driver passes its -use-dynld option on to
++     the linker, which reads it as "-u se-dynld".  Ignore that symbol
++     when linking for ppc-amigaos.  */
++  if (strcmp (name, "se-dynld") == 0
++      && default_target != NULL
++      && strcmp (default_target, "elf32-powerpc-amigaos") == 0)
++    return;
+   ldlang_undef_chain_list_type *new_undef;
+ 
+   new_undef = stat_alloc (sizeof (*new_undef));
+   new_undef->next = ldlang_undef_chain_list_head;
+   ldlang_undef_chain_list_head = new_undef;
+ 
+diff --git a/ld/ldmain.c b/ld/ldmain.c
+index 77b167fd642d4225d151bdf8af73216e251028d1..8c946dff1efa8a38805c64741e9321ed272e2cc7 100644
+--- a/ld/ldmain.c
++++ b/ld/ldmain.c
+@@ -39,12 +39,18 @@
+ #include "ldlex.h"
+ #include "ldfile.h"
+ #include "ldemul.h"
+ #include "ldctor.h"
+ #include "plugin.h"
+ 
++/* AmigaOS provides getrusage(), but its struct rusage has no ru_maxrss.
++   Disable the optional phase resource accounting that requires it.  */
++#if defined (__amiga__) && defined (HAVE_GETRUSAGE)
++#undef HAVE_GETRUSAGE
++#endif
++
+ /* Somewhere above, sys/stat.h got included.  */
+ #if !defined(S_ISDIR) && defined(S_IFDIR)
+ #define	S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+ #endif
+ 
+ #include <string.h>
+@@ -661,12 +667,16 @@ set_program_name (const char *argv0)
+ #endif
+ }
+ 
+ int
+ main (int argc, char **argv)
+ {
++#if defined(__amigaos4__) && defined(__CLIB4__) && !defined(ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++  enableUnixPaths();
++#endif
++
+   char *emulation;
+   long start_time = get_run_time ();
+   time_t start_seconds = time (NULL);
+ 
+ #ifdef HAVE_LC_MESSAGES
+   setlocale (LC_MESSAGES, "");
+diff --git a/ld/scripttempl/elf.sc b/ld/scripttempl/elf.sc
+index 2ded3fa3ddda3d16210d31374555271ed54175f2..025c51430ebe783129f04e3a135000e183452263 100644
+--- a/ld/scripttempl/elf.sc
++++ b/ld/scripttempl/elf.sc
+@@ -42,12 +42,13 @@
+ #	OTHER_GOT_SECTIONS - sections just after .got.
+ #	OTHER_PLT_SECTIONS - sections just after .plt.
+ #	OTHER_SDATA_SECTIONS - sections just after .sdata.
+ #	OTHER_BSS_SYMBOLS - symbols that appear at the start of the
+ #		.bss section besides __bss_start.
+ #	PLT_NEXT_DATA - .plt next to data segment when .plt is in text segment.
++#	PLT_AFTER_TEXT - .plt just after .text when .plt is in text segment.
+ #	DATA_PLT - .plt should be in data segment, not text segment.
+ #	PLT_BEFORE_GOT - .plt just before .got when .plt is in data segement.
+ #	BSS_PLT - .plt should be in bss segment
+ #	NO_REL_RELOCS - Don't include .rel.* sections in script
+ #	NO_RELA_RELOCS - Don't include .rela.* sections in script
+ #	NON_ALLOC_DYN - Place dynamic sections after data segment.
+@@ -644,13 +645,13 @@ cat <<EOF
+   {
+     ${RELOCATING+${INIT_START}}
+     KEEP (*(SORT_NONE(.init)))
+     ${RELOCATING+${INIT_END}}
+   } ${FILL}
+ 
+-  ${TEXT_PLT+${PLT_NEXT_DATA-${PLT} ${OTHER_PLT_SECTIONS}}}
++  ${TEXT_PLT+${PLT_NEXT_DATA-${PLT_AFTER_TEXT-${PLT} ${OTHER_PLT_SECTIONS}}}}
+   
+   ${TINY_READONLY_SECTION}
+   
+   .text         ${RELOCATING-0} :
+   {
+     ${RELOCATING+${TEXT_START_SYMBOLS}}
+@@ -661,12 +662,13 @@ cat <<EOF
+     ${RELOCATING+*(SORT(.text.sorted.*))}
+     *(.text .stub${RELOCATING+ .text.* .gnu.linkonce.t.*})
+     /* .gnu.warning sections are handled specially by elf.em.  */
+     *(.gnu.warning)
+     ${RELOCATING+${OTHER_TEXT_SECTIONS}}
+   } ${FILL}
++  ${TEXT_PLT+${PLT_AFTER_TEXT+${PLT} ${OTHER_PLT_SECTIONS}}}
+   
+   .fini         ${RELOCATING-0}${RELOCATING+${FINI_ADDR}} :
+   {
+     ${RELOCATING+${FINI_START}}
+     KEEP (*(SORT_NONE(.fini)))
+     ${RELOCATING+${FINI_END}}
+diff --git a/ld/testsuite/ld-powerpc/amigaos-brel-strip.d b/ld/testsuite/ld-powerpc/amigaos-brel-strip.d
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6a9528cc217bfe2d73dd7c4e5eb34c42152e9f4
+--- /dev/null
++++ b/ld/testsuite/ld-powerpc/amigaos-brel-strip.d
+@@ -0,0 +1,12 @@
++#source: amigaos-brel.s
++#ld: --defsym unused=1
++#objcopy_linked_file: -S
++#readelf: -Ws
++#name: AmigaOS 4 keeps the entry point when stripping
++
++Symbol table '\.symtab' contains 4 entries:
++.*Num:.*
++.*UND *
++.*SECTION.*\.text
++.*SECTION.*\.data
++.*GLOBAL.*_start
+diff --git a/ld/testsuite/ld-powerpc/amigaos-brel.d b/ld/testsuite/ld-powerpc/amigaos-brel.d
+new file mode 100644
+index 0000000000000000000000000000000000000000..fea646ac74ebce8c24fca2bf190dfb759a56b925
+--- /dev/null
++++ b/ld/testsuite/ld-powerpc/amigaos-brel.d
+@@ -0,0 +1,10 @@
++#ld:
++#objdump: -dr
++#name: AmigaOS 4 resolves BREL references relative to r2
++
++.*: +file format elf32-powerpc-amigaos
++#...
++.* <_start>:
++.*3c 62 00 00 .*addis.*r3,r2,0
++.*80 63 00 08 .*lwz.*r3,8\(r3\)
++.*4e 80 00 20 .*blr
+diff --git a/ld/testsuite/ld-powerpc/amigaos-brel.s b/ld/testsuite/ld-powerpc/amigaos-brel.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ce144d6ca912badb58cd1653cc10c6f88d009db
+--- /dev/null
++++ b/ld/testsuite/ld-powerpc/amigaos-brel.s
+@@ -0,0 +1,8 @@
++	.text
++	.globl _start
++_start:
++	addis 3,2,(x+4)@brel@ha
++	lwz 3,(x+4)@brel@l(3)
++	blr
++	.data
++x:	.long 1, 2
+diff --git a/ld/testsuite/ld-powerpc/powerpc.exp b/ld/testsuite/ld-powerpc/powerpc.exp
+index cd16d70e8c7b9882ffa07ae67d5600cdeff51749..c5908891ae052339f50da145e3449c16415d167d 100644
+--- a/ld/testsuite/ld-powerpc/powerpc.exp
++++ b/ld/testsuite/ld-powerpc/powerpc.exp
+@@ -20,12 +20,17 @@
+ #
+ 
+ if { ![istarget "powerpc*-*-*"]	} {
+     return
+ }
+ 
++if { [istarget "powerpc-*-amigaos*"] } {
++    run_dump_test "amigaos-brel"
++    run_dump_test "amigaos-brel-strip"
++}
++
+ if {[istarget "*-*-vxworks"]} {
+     set ppcvxtests {
+ 	{"VxWorks shared library test 1 (default script)" "-shared" ""
+ 	 "-mregnames" {vxworks1-lib.s}
+ 	 {{readelf --segments vxworks1-lib.sd}}
+ 	 "libvxworks1.so"}
+diff --git a/libiberty/Makefile.in b/libiberty/Makefile.in
+index 6d8c88ebfe77b22d505d5993f4c87fb56f32d74c..3dda0ced0e56010b56f9c7c447607c6c3b829455 100644
+--- a/libiberty/Makefile.in
++++ b/libiberty/Makefile.in
+@@ -141,13 +141,13 @@ CFILES = alloca.c argv.c asprintf.c atexit.c				\
+ 	make-relative-prefix.c						\
+ 	make-temp-file.c md5.c memchr.c memrchr.c memcmp.c memcpy.c     \
+ 	memmem.c memmove.c mempcpy.c memset.c mkstemps.c		\
+ 	objalloc.c obstack.c						\
+ 	partition.c pexecute.c						\
+ 	 pex-common.c pex-djgpp.c pex-msdos.c pex-one.c			\
+-	 pex-unix.c pex-win32.c						\
++	 pex-unix.c pex-win32.c	pex-amigaos.c			\
+          physmem.c putenv.c						\
+ 	random.c regex.c rename.c rindex.c				\
+ 	rust-demangle.c							\
+ 	safe-ctype.c setenv.c setproctitle.c sha1.c sigsetmask.c        \
+ 	 simple-object.c simple-object-coff.c simple-object-elf.c	\
+ 	 simple-object-mach-o.c simple-object-xcoff.c			\
+@@ -214,13 +214,13 @@ CONFIGURED_OFILES = ./asprintf.$(objext) ./atexit.$(objext)		\
+ 	 ./gettimeofday.$(objext)					\
+ 	./index.$(objext) ./insque.$(objext)				\
+ 	./memchr.$(objext) ./memrchr.$(objext) ./memcmp.$(objext) 	\
+ 	./memcpy.$(objext) ./memmem.$(objext) ./memmove.$(objext)	\
+ 	 ./mempcpy.$(objext) ./memset.$(objext) ./mkstemps.$(objext)	\
+ 	./pex-djgpp.$(objext) ./pex-msdos.$(objext)			\
+-	 ./pex-unix.$(objext) ./pex-win32.$(objext)			\
++	 ./pex-unix.$(objext) ./pex-win32.$(objext)	./pex-amigaos.$(objext)		\
+ 	 ./putenv.$(objext)						\
+ 	./random.$(objext) ./rename.$(objext) ./rindex.$(objext)	\
+ 	./setenv.$(objext) 						\
+ 	 ./setproctitle.$(objext)					\
+ 	 ./sigsetmask.$(objext) ./snprintf.$(objext)			\
+ 	 ./stpcpy.$(objext) ./stpncpy.$(objext) ./strcasecmp.$(objext)	\
+@@ -1185,12 +1185,22 @@ $(CONFIGURED_OFILES): stamp-picdir stamp-noasandir
+ 	else true; fi
+ 	if [ x"$(NOASANFLAG)" != x ]; then \
+ 	  $(COMPILE.c) $(PICFLAG) $(NOASANFLAG) $(srcdir)/pex-unix.c -o noasan/$@; \
+ 	else true; fi
+ 	$(COMPILE.c) $(srcdir)/pex-unix.c $(OUTPUT_OPTION)
+ 
++./pex-amigaos.$(objext): $(srcdir)/pex-amigaos.c config.h $(INCDIR)/ansidecl.h \
++	$(INCDIR)/libiberty.h $(srcdir)/pex-common.h
++	if [ x"$(PICFLAG)" != x ]; then \
++	  $(COMPILE.c) $(PICFLAG) $(srcdir)/pex-amigaos.c -o pic/$@; \
++	else true; fi
++	if [ x"$(NOASANFLAG)" != x ]; then \
++	  $(COMPILE.c) $(PICFLAG) $(NOASANFLAG) $(srcdir)/pex-amigaos.c -o noasan/$@; \
++	else true; fi
++	$(COMPILE.c) $(srcdir)/pex-amigaos.c $(OUTPUT_OPTION)
++
+ ./pex-win32.$(objext): $(srcdir)/pex-win32.c config.h $(INCDIR)/ansidecl.h \
+ 	$(INCDIR)/libiberty.h $(srcdir)/pex-common.h
+ 	if [ x"$(PICFLAG)" != x ]; then \
+ 	  $(COMPILE.c) $(PICFLAG) $(srcdir)/pex-win32.c -o pic/$@; \
+ 	else true; fi
+ 	if [ x"$(NOASANFLAG)" != x ]; then \
+diff --git a/libiberty/configure b/libiberty/configure
+index 379a3cfa9c3af4971bc4acbec53f082c495126f8..22a7e81da108a11b9b017a800e6f372c87653c77 100755
+--- a/libiberty/configure
++++ b/libiberty/configure
+@@ -7903,12 +7903,13 @@ fi
+ 
+ # Figure out which version of pexecute to use.
+ case "${host}" in
+      *-*-mingw* | *-*-winnt*)	pexecute=pex-win32  ;;
+      *-*-msdosdjgpp*)		pexecute=pex-djgpp  ;;
+      *-*-msdos*)		pexecute=pex-msdos  ;;
++	 powerpc-*-amigaos*)	pexecute=pex-amigaos ;;
+      *)				pexecute=pex-unix   ;;
+ esac
+ 
+ 
+ { $as_echo "$as_me:${as_lineno-$LINENO}: checking for SHA1 HW acceleration support" >&5
+ $as_echo_n "checking for SHA1 HW acceleration support... " >&6; }
+diff --git a/libiberty/configure.ac b/libiberty/configure.ac
+index 03b835ce82801a896855ca29efe4378277a2d33d..92b074ffc6d27e7531f8457bfc141658b306bf9a 100644
+--- a/libiberty/configure.ac
++++ b/libiberty/configure.ac
+@@ -762,12 +762,13 @@ fi
+ 
+ # Figure out which version of pexecute to use.
+ case "${host}" in
+      *-*-mingw* | *-*-winnt*)	pexecute=pex-win32  ;;
+      *-*-msdosdjgpp*)		pexecute=pex-djgpp  ;;
+      *-*-msdos*)		pexecute=pex-msdos  ;;
++	 powerpc-*-amigaos*)	pexecute=pex-amigaos ;;
+      *)				pexecute=pex-unix   ;;
+ esac
+ AC_SUBST(pexecute)
+ 
+ AC_MSG_CHECKING([for SHA1 HW acceleration support])
+ AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+diff --git a/libiberty/fnmatch.c b/libiberty/fnmatch.c
+index a103aeba9527ae48f4aeb2e336e5facd38691efd..fec24d162b373177e673b1c371e9f48bea5ee5a1 100644
+--- a/libiberty/fnmatch.c
++++ b/libiberty/fnmatch.c
+@@ -44,12 +44,15 @@ Boston, MA 02110-1301, USA.  */
+ #endif
+ 
+ #include <errno.h>
+ #include <fnmatch.h>
+ #include <safe-ctype.h>
+ 
++/* AmigaOS 4 clib4 provides fnmatch.  */
++#if !(defined(__amigaos4__) && defined(__CLIB4__))
++
+ /* Comment out all this code if we are using the GNU C Library, and are not
+    actually compiling the library itself.  This code is part of the GNU C
+    Library, but also included in many other GNU distributions.  Compiling
+    and linking in this code is a waste when using the GNU C library
+    (especially if it is a shared library).  Rather than having every GNU
+    program understand `configure --with-gnu-libc' and omit the object files,
+@@ -215,6 +218,7 @@ fnmatch (const char *pattern, const char *string, int flags)
+     return 0;
+ 
+   return FNM_NOMATCH;
+ }
+ 
+ #endif	/* _LIBC or not __GNU_LIBRARY__.  */
++#endif  /* not (AMIGAOS and CLIB4) */
+diff --git a/libiberty/lbasename.c b/libiberty/lbasename.c
+index b43e0bff4709c27ca7bb981c18a99d82f20306fb..4b56bded809e327ceca16195185c4c1f56050af5 100644
+--- a/libiberty/lbasename.c
++++ b/libiberty/lbasename.c
+@@ -70,15 +70,32 @@ dos_lbasename (const char *name)
+     if (IS_DOS_DIR_SEPARATOR (*name))
+       base = name + 1;
+ 
+   return base;
+ }
+ 
++#ifdef HAVE_AMIGA_BASED_FILE_SYSTEM
++const char *
++amiga_lbasename (const char *name)
++{
++  const char *base = name;
++
++  /* The last slash or volume separator starts the basename.  */
++  for (; *name; name++)
++    if (IS_AMIGOS_DIR_SEPARATOR (*name))
++      base = name + 1;
++
++  return base;
++}
++#endif
++
+ const char *
+ lbasename (const char *name)
+ {
+ #if defined (HAVE_DOS_BASED_FILE_SYSTEM)
+   return dos_lbasename (name);
++#elif defined (HAVE_AMIGA_BASED_FILE_SYSTEM)
++  return amiga_lbasename (name);
+ #else
+   return unix_lbasename (name);
+ #endif
+ }
+diff --git a/libiberty/make-temp-file.c b/libiberty/make-temp-file.c
+index a19ded1b65a49963bab4ed1d6fbfa80cfbbcaf9b..89a54c7af619c04e2a2fb8b3464f46d84399a7c3 100644
+--- a/libiberty/make-temp-file.c
++++ b/libiberty/make-temp-file.c
+@@ -116,13 +116,15 @@ files in.
+ 
+ const char *
+ choose_tmpdir (void)
+ {
+   if (!memoized_tmpdir)
+     {
+-#if !defined(_WIN32) || defined(__CYGWIN__)
++#if defined (__amigaos4__) && defined (ENABLE_HAVE_AMIGA_BASED_FILE_SYSTEM)
++      memoized_tmpdir = xstrdup ("T:");
++#elif !defined(_WIN32) || defined(__CYGWIN__)
+       const char *base = 0;
+       char *tmpdir;
+       unsigned int len;
+       
+ #ifdef VMS
+       /* Try VMS standard temp logical.  */
+diff --git a/libiberty/pex-amigaos.c b/libiberty/pex-amigaos.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..557365368b1da41b90f5f0cd50d0a730dde6efcd
+--- /dev/null
++++ b/libiberty/pex-amigaos.c
+@@ -0,0 +1,325 @@
++/* Utilities to execute a program in a subprocess (possibly linked by pipes
++   with other subprocesses), and wait for it.  Generic AMIGAOS specialization.
++   Copyright (C) 1996, 1997, 1998, 1999, 2000, 2001, 2003, 2005
++   Free Software Foundation, Inc.
++
++This file is part of the libiberty library.
++Libiberty is free software; you can redistribute it and/or
++modify it under the terms of the GNU Library General Public
++License as published by the Free Software Foundation; either
++version 2 of the License, or (at your option) any later version.
++
++Libiberty is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++Library General Public License for more details.
++
++You should have received a copy of the GNU Library General Public
++License along with libiberty; see the file COPYING.LIB.  If not,
++write to the Free Software Foundation, Inc., 51 Franklin Street - Fifth Floor,
++Boston, MA 02110-1301, USA.  */
++
++#include "pex-common.h"
++
++#include <stdio.h>
++#include <errno.h>
++#ifdef NEED_DECLARATION_ERRNO
++extern int errno;
++#endif
++#ifdef HAVE_STDLIB_H
++#include <stdlib.h>
++#endif
++#include <string.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <ctype.h>
++
++/* Use ECHILD if available, otherwise use EINVAL.  */
++#ifdef ECHILD
++#define PWAIT_ERROR ECHILD
++#else
++#define PWAIT_ERROR EINVAL
++#endif
++
++#if !defined(FD_CLOEXEC)
++#define FD_CLOEXEC 1
++#endif
++
++static int pex_amiga_open_read (struct pex_obj *, const char *, int);
++static int pex_amiga_open_write (struct pex_obj *, const char *, int, int);
++static pid_t pex_amiga_exec_child (struct pex_obj *, int, const char *,
++				 char * const *, char * const *,
++				 int, int, int, int,
++				 const char **, int *);
++static int pex_amiga_close (struct pex_obj *, int);
++static pid_t pex_amiga_wait (struct pex_obj *, pid_t, int *, struct pex_time *,
++			   int, const char **, int *);
++static FILE *pex_amiga_fdopenr (struct pex_obj *, int, int);
++static FILE *pex_amiga_fdopenw (struct pex_obj *, int, int);
++
++/* The list of functions we pass to the common routines.  */
++
++const struct pex_funcs funcs =
++{
++  pex_amiga_open_read,
++  pex_amiga_open_write,
++  pex_amiga_exec_child,
++  pex_amiga_close,
++  pex_amiga_wait,
++  NULL, /* pipe */
++  pex_amiga_fdopenr,
++  pex_amiga_fdopenw,
++  NULL, /* cleanup */
++};
++
++/* Return a newly initialized pex_obj structure.  */
++
++struct pex_obj *
++pex_init (int flags, const char *pname, const char *tempbase)
++{
++  /* AMIGAOS does not support pipes.  */
++  flags &= ~ PEX_USE_PIPES;
++  return pex_init_common (flags, pname, tempbase, &funcs);
++}
++
++/* Open a file for reading.  */
++
++static int
++pex_amiga_open_read (struct pex_obj *obj ATTRIBUTE_UNUSED, const char *name,
++		    int binary ATTRIBUTE_UNUSED)
++{
++  return open (name, O_RDONLY);
++}
++
++/* Open a file for writing.  */
++
++static int
++pex_amiga_open_write (struct pex_obj *obj ATTRIBUTE_UNUSED, const char *name,
++		     int binary ATTRIBUTE_UNUSED, int append)
++{
++  /* Note that we can't use O_EXCL here because gcc may have already
++     created the temporary file via make_temp_file.  */
++  return open (name, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0666);
++}
++
++/* Close a file.  */
++
++static int
++pex_amiga_close (struct pex_obj *obj ATTRIBUTE_UNUSED, int fd)
++{
++  return close (fd);
++}
++
++/* Execute a child.  */
++
++const unsigned char __shell_escape_character = '\\';
++
++static pid_t
++pex_amiga_exec_child (struct pex_obj *obj, int flags ATTRIBUTE_UNUSED, const char *executable ATTRIBUTE_UNUSED,
++		     char * const * argv, char * const * env ATTRIBUTE_UNUSED,
++		     int in ATTRIBUTE_UNUSED, int out ATTRIBUTE_UNUSED, int errdes ATTRIBUTE_UNUSED,
++		     int toclose ATTRIBUTE_UNUSED, const char **errmsg, int *err)
++{
++  int rc;
++  char *scmd,*s;
++  int i,j,c,len,arglen;
++  int need_quote;
++  int already_have_quote;
++  int escaped;
++  int *statuses;
++
++  len = 0;
++
++  for(i = 0 ; argv[i] != NULL ; i++)
++  {
++    arglen = strlen(argv[i]);
++
++    len += 1 + arglen;
++
++    need_quote = already_have_quote = 0;
++
++    /* Check if this parameter is already surrounded by double quotes.
++       What counts is that the first character is a double quote. We
++       hope that the last character is an unescaped double quote, but
++       don't check for it. */
++    if(argv[i][0] == '\"')
++    {
++      already_have_quote = 1;
++    }
++    else
++    {
++      /* Check if there's a blank space in the argument. If so, we will
++	 need to add double quote characters. */
++      for (j = 0 ; j < arglen ; j++)
++      {
++	c = argv[i][j];
++
++	if (isspace(c))
++	{
++	  need_quote = 1;
++	  break;
++	}
++      }
++
++      /* Make room for the double quote characters that we will have to add. */
++      if(need_quote)
++	len += 2;
++    }
++
++    /* Check if there are " or * characters in the quoted string which
++       may have to be escaped. */
++    if (need_quote || already_have_quote)
++    {
++      for (j = 0 ; j < arglen ; j++)
++      {
++	c = argv[i][j];
++
++	/* We just might have to add an escape character in front of these two. */
++	if (c == '\"' || c == '*')
++		len++;
++      }
++    }
++  }
++
++  s = scmd = (char *) xmalloc (len+1);
++
++  for(i = 0 ; argv[i] != NULL ; i++)
++  {
++    arglen = strlen(argv[i]);
++
++    need_quote = already_have_quote = 0;
++
++    if (argv[i][0] == '\"')
++    {
++      already_have_quote = 1;
++    }
++    else
++    {
++      for (j = 0 ; j < arglen ; j++)
++      {
++	c = argv[i][j];
++
++	if (isspace(c))
++	{
++	  need_quote = 1;
++	  break;
++	}
++      }
++    }
++
++    if(s != scmd)
++      (*s++) = ' ';
++
++    if(need_quote)
++      (*s++) = '\"';
++
++    escaped = 0;
++
++    for(j = 0 ; j < arglen ; j++)
++    {
++      c = argv[i][j];
++
++      /* If this is a " or * and the parameter is quoted, try to
++	 add an escape character in front of it. */
++      if((c == '\"' || c == '*') && (need_quote || already_have_quote))
++	    {
++	/* Careful, don't escape the first double
++	   quote character by mistake. */
++	if(!already_have_quote || j > 0)
++	{
++	  /* Don't add an escape character here if the previous character
++	     already was an escape character. */
++	  if(!escaped)
++	    (*s++) = '*';
++	      }
++      }
++
++      (*s++) = c;
++
++      /* Remember if the last character read was an escape character. */
++      if (escaped)
++	escaped = 0;
++      else
++	escaped = (c == __shell_escape_character && c != '*');
++    }
++
++    if(need_quote)
++      (*s++) = '\"';
++  }
++
++  (*s) = '\0';
++
++  rc = system (scmd);
++
++  free (scmd);
++
++  if (rc == -1)
++  {
++    *err = errno;
++    *errmsg = install_error_msg;
++    return -1;
++  }
++
++  /* Save the exit status for later.  When we are called, obj->count
++     is the number of children which have executed before this
++     one.  */
++  statuses = (int *) obj->sysdep;
++  statuses = XRESIZEVEC (int, statuses, obj->count + 1);
++  statuses[obj->count] = (rc << 8); /* Tuck the status away for pwait */
++  obj->sysdep = (void *) statuses;
++
++  return obj->count;
++}
++
++/* Create a pipe.  */
++/*
++static int
++pex_amiga_pipe (struct pex_obj *obj ATTRIBUTE_UNUSED, int *p,
++	       int binary ATTRIBUTE_UNUSED)
++{
++  return pipe (p);
++}
++*/
++
++/* Get a FILE pointer to read from a file descriptor.  */
++
++static FILE *
++pex_amiga_fdopenr (struct pex_obj *obj ATTRIBUTE_UNUSED, int fd,
++		  int binary ATTRIBUTE_UNUSED)
++{
++  return fdopen (fd, "r");
++}
++
++/* Get a FILE pointer to write to a file descriptor.  */
++
++static FILE *
++pex_amiga_fdopenw (struct pex_obj *obj ATTRIBUTE_UNUSED, int fd,
++		  int binary ATTRIBUTE_UNUSED)
++{
++  if (fcntl (fd, F_SETFD, FD_CLOEXEC) < 0)
++    return NULL;
++  return fdopen (fd, "w");
++}
++
++
++/* Wait for a child process to complete.  Actually the child process
++   has already completed, and we just need to return the exit
++   status.  */
++
++static pid_t
++pex_amiga_wait (struct pex_obj *obj, pid_t pid, int *status,
++		struct pex_time *time, int done ATTRIBUTE_UNUSED,
++		const char **errmsg ATTRIBUTE_UNUSED,
++		int *err ATTRIBUTE_UNUSED)
++{
++  int *statuses;
++
++  if (time != NULL)
++    memset (time, 0, sizeof (struct pex_time));
++
++  statuses = (int *) obj->sysdep;
++  *status = statuses[pid];
++
++  return 0;
++}
+-- 
+2.55.0
+

@@ -1,0 +1,271 @@
+From 7061e3b73d6b457ac7e9b6bb2637b77e4e19f7c4 Mon Sep 17 00:00:00 2001
+From: Marlon Beijer <marlon@eevul.org>
+Date: Mon, 28 Dec 2026 16:44:32 +0100
+Subject: [PATCH 3/6] AmigaOS 4: keep section symbols for relocations rewritten
+ by strip
+
+Keep HAS_RELOC and generate section symbols when stripping Amiga ELF
+objects. Otherwise rewriting a reference to a stripped definition can
+fail with a missing .sbss symbol. The input need not contain a section
+symbol in the first place.
+
+Check that the relocation retains both the symbol offset and its addend.
+Check the loader symbols and the rejection of --strip-section-headers
+in place of expecting an empty symbol table or missing section headers.
+---
+ binutils/objcopy.c                            | 20 +++++--
+ binutils/testsuite/binutils-all/objcopy.exp   | 60 ++++++++++++++++++-
+ .../binutils-all/strip-amigaos-headers.d      |  5 ++
+ .../binutils-all/strip-amigaos-reloc.d        |  8 +++
+ .../binutils-all/strip-amigaos-reloc.s        |  7 +++
+ .../binutils-all/strip-section-headers-1.d    |  2 +
+ 6 files changed, 93 insertions(+), 9 deletions(-)
+ create mode 100644 binutils/testsuite/binutils-all/strip-amigaos-headers.d
+ create mode 100644 binutils/testsuite/binutils-all/strip-amigaos-reloc.d
+ create mode 100644 binutils/testsuite/binutils-all/strip-amigaos-reloc.s
+
+diff --git a/binutils/objcopy.c b/binutils/objcopy.c
+index 4326810dbc04d1ef7d6667be9e30beb305507212..0a428cf646cd378fcb3b92b128d7b971ce55c717 100644
+--- a/binutils/objcopy.c
++++ b/binutils/objcopy.c
+@@ -1600,13 +1600,13 @@ static bool
+ is_amigaos_elf (bfd *abfd)
+ {
+   return (bfd_get_flavour (abfd) == bfd_target_elf_flavour
+ 	  && get_elf_backend_data (abfd)->target_os == is_amigaos);
+ }
+ 
+-/* Return true if NAME is one of the symbols that the loader needs in
++/* Return true if SYM is one of the symbols that the loader needs in
+    an executable even after strip --strip-all: the entry point
+    _start, the __amigaos4__ and __amigappc__ markers that identify
+    the file (there is no official OS/ABI value for AmigaOS), and
+    _SDA_BASE_ for the small data model.  */
+ 
+ static bool
+@@ -2882,13 +2882,14 @@ copy_object (bfd *ibfd, bfd *obfd, const bfd_arch_info_type *input_arch)
+ 
+       flags = bfd_get_file_flags (ibfd);
+       flags |= bfd_flags_to_set;
+       flags &= ~bfd_flags_to_clear;
+       flags &= bfd_applicable_file_flags (obfd);
+ 
+-      if (strip_symbols == STRIP_ALL)
++      /* Amiga ELF loaders still need relocations after stripping.  */
++      if (strip_symbols == STRIP_ALL && !is_amigaos_elf (obfd))
+ 	flags &= ~HAS_RELOC;
+ 
+       if (!bfd_set_start_address (obfd, start)
+ 	  || !bfd_set_file_flags (obfd, flags))
+ 	{
+ 	  bfd_nonfatal_message (NULL, ibfd, NULL, NULL);
+@@ -3415,16 +3416,23 @@ copy_object (bfd *ibfd, bfd *obfd, const bfd_arch_info_type *input_arch)
+   /* Symbol filtering must happen after the output sections
+      have been created, but before their contents are set.  */
+   dhandle = NULL;
+   if (convert_debugging)
+     dhandle = read_debugging_info (ibfd, isympp, symcount, false);
+ 
+-  if ((obfd->flags & (EXEC_P | DYNAMIC)) != 0
+-      && (obfd->flags & HAS_RELOC) == 0)
+-    {
+-      if (bfd_keep_unused_section_symbols (obfd) || keep_section_symbols)
++  /* Amiga ELF targets rewrite relocations against stripped definitions
++     to refer to section symbols, even for relocatable objects that lack
++     those symbols in the input.  */
++  bool keep_reloc_sections
++    = strip_symbols == STRIP_ALL && is_amigaos_elf (obfd);
++  if (keep_reloc_sections
++      || ((obfd->flags & (EXEC_P | DYNAMIC)) != 0
++	  && (obfd->flags & HAS_RELOC) == 0))
++    {
++      if (keep_reloc_sections
++	  || bfd_keep_unused_section_symbols (obfd) || keep_section_symbols)
+ 	{
+ 	  /* Non-relocatable inputs may not have the unused section
+ 	     symbols.  Mark all section symbols as used to generate
+ 	     section symbols.  */
+ 	  asection *asect;
+ 	  for (asect = obfd->sections; asect != NULL; asect = asect->next)
+diff --git a/binutils/testsuite/binutils-all/objcopy.exp b/binutils/testsuite/binutils-all/objcopy.exp
+index 869fc2b3d909fffdf2efc49dde19c9f98f5ea3b3..5e7687247e1f56cfaa9f5a87381ef6c149e346bd 100644
+--- a/binutils/testsuite/binutils-all/objcopy.exp
++++ b/binutils/testsuite/binutils-all/objcopy.exp
+@@ -504,12 +504,44 @@ if {$low == "" || $origstart == ""} then {
+ 		pass "objcopy --adjust-section-vma ="
+ 	    }
+ 	}
+     }
+ }
+ 
++# AmigaOS 4 resolves imports and applies relocations at load time.
++# Check the symbols left in testprog rather than expecting an empty table.
++proc amigaos_strip_testprog {output executable keep_main} {
++    set main 0
++    set start 0
++    set marker 0
++    set text 0
++    foreach line [split [string trim $output] "\n"] {
++	set line [string trim $line]
++	if {[regexp {^[Uw] [^ ]+$} $line]} {
++	    continue
++	}
++	if {!$executable && [regexp {^[0-9a-fA-F]+ [a-z] \.} $line]} {
++	    if {[regexp { t \.text$} $line]} {
++		set text 1
++	    }
++	    continue
++	}
++	if {[regexp {^[0-9a-fA-F]+ T main$} $line]} {
++	    set main 1
++	} elseif {$executable && [regexp {^[0-9a-fA-F]+ T _start$} $line]} {
++	    set start 1
++	} elseif {$executable && [regexp {^0*1 A __amigaos4__$} $line]} {
++	    set marker 1
++	} elseif {!$executable
++		  || ![regexp {^[0-9a-fA-F]+ [a-zA-Z] (_SDA_BASE_|__amigappc__)$} $line]} {
++	    return 0
++	}
++    }
++    return [expr {$main == $keep_main && ($executable ? ($start && $marker) : $text)}]
++}
++
+ # Test stripping an object.
+ 
+ proc strip_test { } {
+     global AR
+     global CC
+     global STRIP
+@@ -608,13 +640,18 @@ proc strip_test { } {
+ 	fail $test
+ 	return
+     }
+ 
+     set exec_output [binutils_run $NM "-a $NMFLAGS $objfile"]
+     set exec_output [prune_warnings $exec_output]
+-    if ![string match "*: no symbols*" $exec_output] {
++    if {[istarget "powerpc-*-amigaos*"]} {
++	if {![amigaos_strip_testprog $exec_output 0 0]} {
++	    fail $test
++	    return
++	}
++    } elseif {![string match "*: no symbols*" $exec_output]} {
+ 	fail $test
+ 	return
+     }
+ 
+     pass $test
+ }
+@@ -661,12 +698,17 @@ proc strip_test_with_saving_a_symbol { } {
+ 
+     pass $test
+ }
+ 
+ strip_test_with_saving_a_symbol
+ 
++if {[istarget "powerpc-*-amigaos*"]} {
++    run_dump_test "strip-amigaos-reloc"
++    run_dump_test "strip-amigaos-headers"
++}
++
+ # An import in one file must not act like -K for the next file.
+ if {([istarget "powerpc-*-amigaos*"])
+     && ![is_remote host]} {
+     set test "strip keeps imports local to each input"
+     set asmfile $srcdir/$subdir/strip-import.s
+     set first tmpdir/strip-import.o
+@@ -953,13 +995,19 @@ proc strip_executable { prog flags test1 test2 } {
+ 		fail "$test1 preserving OS/ABI"
+ 	    }
+ 	}
+     }
+ 
+     set exec_output [binutils_run $NM "$NMFLAGS ${copyfile}"]
+-    if ![string match "*: no symbols*" $exec_output] {
++    if {[istarget "powerpc-*-amigaos*"]} {
++	if {![amigaos_strip_testprog $exec_output 1 0]} {
++	    fail $test1
++	    return
++	}
++	pass $test1
++    } elseif {![string match "*: no symbols*" $exec_output]} {
+ 	fail $test1
+ 	return
+     }
+ 
+     if [string equal "" $test2] {
+ 	return
+@@ -1006,13 +1054,19 @@ proc strip_executable_with_saving_a_symbol { prog flags test1 test2 } {
+ 	# this test.
+ 
+ 	# Using "" not {} to get the \n and \r translated.
+ 	regsub "^\[0-9a-fA-F\]+\[ \]+T Main\[\n\r\]+" $exec_output "" exec_output
+     }
+ 
+-    if {![regexp {^([0-9a-fA-F]+)?[ ]+[TtDd] _?main} $exec_output]} {
++    if {[istarget "powerpc-*-amigaos*"]} {
++	if {![amigaos_strip_testprog $exec_output 1 1]} {
++	    fail $test1
++	    return
++	}
++	pass $test1
++    } elseif {![regexp {^([0-9a-fA-F]+)?[ ]+[TtDd] _?main} $exec_output]} {
+ 	fail $test1
+ 	return
+     }
+ 
+     if [string equal "" $test2] {
+ 	return
+diff --git a/binutils/testsuite/binutils-all/strip-amigaos-headers.d b/binutils/testsuite/binutils-all/strip-amigaos-headers.d
+new file mode 100644
+index 0000000000000000000000000000000000000000..b110274dd407ba7ce1c1765b2f701ede3e753647
+--- /dev/null
++++ b/binutils/testsuite/binutils-all/strip-amigaos-headers.d
+@@ -0,0 +1,5 @@
++#PROG: strip
++#source: strip-amigaos-reloc.s
++#strip: --strip-section-headers
++#error: .*--strip-section-headers is unsupported on .*
++#name: AmigaOS 4 strip rejects removal of loader section headers
+diff --git a/binutils/testsuite/binutils-all/strip-amigaos-reloc.d b/binutils/testsuite/binutils-all/strip-amigaos-reloc.d
+new file mode 100644
+index 0000000000000000000000000000000000000000..c005866a21201bbcf9af88f1095b60e1e6dd28c3
+--- /dev/null
++++ b/binutils/testsuite/binutils-all/strip-amigaos-reloc.d
+@@ -0,0 +1,8 @@
++#PROG: strip
++#strip: --strip-all
++#readelf: -rW
++#name: AmigaOS 4 strip preserves the section-relative addend
++
++Relocation section '\.rela.text' at offset .* contains 1 entry:
++.*
++0+ +[0-9a-f]+ +R_PPC_ADDR32 +0+ +\.sbss \+ c
+diff --git a/binutils/testsuite/binutils-all/strip-amigaos-reloc.s b/binutils/testsuite/binutils-all/strip-amigaos-reloc.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6822afde640c2db271df8c83ebda1d036c041fb
+--- /dev/null
++++ b/binutils/testsuite/binutils-all/strip-amigaos-reloc.s
+@@ -0,0 +1,7 @@
++	.text
++	.long value+4
++	.section .sbss,"aw",@nobits
++	.space 8
++	.globl value
++value:
++	.space 8
+diff --git a/binutils/testsuite/binutils-all/strip-section-headers-1.d b/binutils/testsuite/binutils-all/strip-section-headers-1.d
+index dc249bba779cb5d57299c94c9842d2cfcc38776e..00883fe40f8bf31a1819d3add995554ed77e43c3 100644
+--- a/binutils/testsuite/binutils-all/strip-section-headers-1.d
++++ b/binutils/testsuite/binutils-all/strip-section-headers-1.d
+@@ -1,5 +1,7 @@
+ #PROG: strip
+ #strip: -g --strip-section-headers
+ #readelf: -S
++# AmigaOS 4 executables are loaded by section.
++#notarget: powerpc*-*-amigaos*
+ 
+ There are no sections in this file.
+-- 
+2.55.0
+
