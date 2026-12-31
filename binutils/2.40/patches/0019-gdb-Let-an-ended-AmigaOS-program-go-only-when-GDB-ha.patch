@@ -1,0 +1,90 @@
+From 5417bad4ef72e93bb9d08dcd0446eea043ba7263 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:08:09 +0000
+Subject: [PATCH 19/20] gdb: Let an ended AmigaOS program go only when GDB has
+ said so
+
+The process that GDB has started waits, when it has ended, for a signal
+from GDB before DOS unloads its code: GDB still takes its breakpoints
+out and removes the debug hook. It waited for Ctrl-F alone. When the
+program faulted while GDB's "kill" made it end, it could leave that wait
+early, and GDB then called the system with a task that no longer
+existed: GDB crashed, about once in 50 times.
+
+Patch 0019 for binutils 2.40: the process leaves only when GDB has
+counted it as let go, and GDB sends its signals before it restarts the
+task.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 7351b9b8..51898088 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -283,6 +283,10 @@ static int32 (*inferior_entry) (STRPTR,int32,struct ExecBase *);
+ static void *inferior_exit_buf[5];
+ static volatile bool inferior_entered;
+ static volatile bool inferior_abort;
++/* The programs that GDB has started, and the last of them that it has let go
++   after its end, see amigaos_debug_kill () */
++static volatile uint32 inferior_runs;
++static volatile uint32 inferior_released_run;
+ 
+ #define MAX_DEBUG_MESSAGES 64
+ 
+@@ -2674,6 +2678,8 @@ ppc_amigaos_nat_target::process_ended (struct debugger_message *message)
+ 
+ 	/* DOS unloads the code, when the program's own child processes have ended too.
+ 	   They can still be running it.  */
++	inferior_released_run = inferior_runs;
++	__sync_synchronize ();
+ 	IExec->Signal ((struct Task *)message->process,SIGBREAKF_CTRL_F);
+ 	free_message (message);
+ }
+@@ -2805,8 +2811,10 @@ ppc_amigaos_nat_target::end_process ()
+ 
+ 	if (!message)
+ 	{
+-		IExec->RestartTask (task,0);
++		/* The signal first: once it runs, it can be waiting for something
++		   else by the time the signal is sent */
+ 		IExec->Signal (task,SIGBREAKF_CTRL_C | task->tc_SigWait);
++		IExec->RestartTask (task,0);
+ 		message = wait_for_process (true,PROCESS_TIMEOUT);
+ 	}
+ 
+@@ -3124,6 +3132,7 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 	dmsg->msg.mn_Node.ln_Name	= (char*)"DeathMessage";
+ 	dmsg->msg.mn_ReplyPort		= amigaos_debug_hook_data.debugger_port;
+ 	dmsg->flags					= DM_FLAGS_TASK_FINAL;
++	inferior_runs++;
+ 	dmsg->signal				= -1; 	
+ 
+ 	dmsg->seglist = (void*)IDOS->LoadSeg( exec_file );
+@@ -3393,11 +3402,17 @@ VOID amigaos_debug_kill( int32 return_code,struct debugger_message *dmsg )
+ 
+ 	bool detached = dmsg->flags != DM_FLAGS_TASK_FINAL;
+ 
++	/* GDB has one program at a time, and starts the next one only when it
++	   has taken this one's death message: so this is its number */
++	uint32 run = inferior_runs;
++
+ 	IExec->SetSignal (0,SIGBREAKF_CTRL_F);
+ 	IExec->PutMsg( dmsg->msg.mn_ReplyPort,(struct Message *)dmsg );	
+ 
+-	/* DOS unloads the code after this.  GDB first takes its breakpoints out.  */
+-	if (!detached)
++	/* DOS unloads the code after this.  GDB first takes its breakpoints out,
++	   and still needs the task.  Not the signal alone: the task can get it
++	   from somewhere else, or with the signals that GDB sent to make it end.  */
++	while (!detached && (int32)(inferior_released_run - run) < 0)
+ 		IExec->Wait (SIGBREAKF_CTRL_F);
+ 
+ 	/* The program's own child processes run its code, too */
+-- 
+2.53.0
+
