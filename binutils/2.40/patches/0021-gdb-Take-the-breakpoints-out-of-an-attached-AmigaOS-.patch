@@ -1,0 +1,182 @@
+From 9de90cc344eb79bdc6be9b48909b27d2b1258cd9 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:40:28 +0000
+Subject: [PATCH] gdb: Take the breakpoints out of an attached AmigaOS program
+
+When a program that GDB has attached to ends by itself, the breakpoints
+stay in its code. The system keeps the code of an ended program for a
+while and uses it for the next start of the same file: that copy then
+runs into a trap that nobody handles. The same happens to a running
+program when GDB gets Ctrl-D while it waits: GDB reports an exit and
+quits, the program lives on with the traps in it.
+
+GDB now keeps a list of the traps that it has written. At the end of an
+attached program and at Ctrl-D it writes the old instructions back
+where a trap still stands and makes the pages read-only again. At
+Ctrl-D the tasks are held for that, then they run on without the hook.
+detach takes the breakpoints out before it lets the tasks go.
+
+Patch 0021 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 97 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 94 insertions(+), 3 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 8b58e491..2af92887 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -438,7 +438,19 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 		CORE_ADDR addr = bp_tgt->reqstd_address;
+ 
+ 		if (find_pc_section (addr))
+-			return inf_child_target::insert_breakpoint (gdbarch,bp_tgt);
++		{
++			int val = inf_child_target::insert_breakpoint (gdbarch,bp_tgt);
++
++			if (!val && bp_tgt->shadow_len == 4)
++			{
++				struct placed_trap t;
++
++				t.addr = bp_tgt->placed_address;
++				memcpy (t.old,bp_tgt->shadow_contents,4);
++				placed_traps.push_back (t);
++			}
++			return val;
++		}
+ 
+ 		/* GDB asks for this when a task that it steps has been held somewhere
+ 		   else than expected: a breakpoint at the place where the task is, to
+@@ -472,9 +484,27 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 				return 0;
+ 			}
+ 
++		for (size_t i = 0; i < placed_traps.size (); i++)
++			if (placed_traps[i].addr == bp_tgt->placed_address)
++			{
++				placed_traps.erase (placed_traps.begin () + i);
++				break;
++			}
++
+ 		return inf_child_target::remove_breakpoint (gdbarch,bp_tgt,reason);
+ 	}
+ 
++	/* The breakpoints that are written in the program's code now.  When a
++	   program that GDB has only attached to ends, GDB hears of it afterwards,
++	   and GDB's own way of taking them out is gone with the process.  */
++	struct placed_trap
++	{
++		CORE_ADDR addr;
++		gdb_byte old[4];
++	};
++	std::vector<placed_trap> placed_traps;
++	void restore_left_traps ();
++
+ 	enum { MAX_PHANTOMS = 16, PHANTOM_STOP = -1, MAX_HOMES = 16 };
+ 	CORE_ADDR phantoms[MAX_PHANTOMS];
+ 	struct Task *phantom_tasks[MAX_PHANTOMS];
+@@ -1784,6 +1814,48 @@ ppc_amigaos_nat_target::open_code ()
+ 	IExec->DebugPrintF ("[GDB] %s: %ld pages of code are writable now, %ld files\n",__func__,(long)code_pages.size (),(long)code_files);
+ }
+ 
++/* The program has ended by itself with breakpoints in it.  The system keeps
++   its code for the next start, so a trap that stays there is run by a program
++   that nobody debugs.  Only where the page is still there and the trap still
++   stands: the memory can be somebody else's by now.  */
++void
++ppc_amigaos_nat_target::restore_left_traps ()
++{
++	const gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++	int count = 0;
++
++	if (IMMU && !placed_traps.empty ())
++	{
++		APTR user_stack = IExec->SuperState ();
++
++		for (const placed_trap &t : placed_traps)
++		{
++			uint32 addr = (uint32)t.addr, page = addr & ~4095U;
++			ULONG attrs = IMMU->GetMemoryAttrs ((APTR)page,0);
++
++			if ((attrs & MEMATTRF_NOT_MAPPED) || memcmp ((void *)addr,trap,4))
++				continue;
++
++			bool readonly = (attrs & MEMATTRF_RW_MASK) == MEMATTRF_SUPER_RO_USER_RO;
++
++			if (readonly)
++				IMMU->SetMemoryAttrs ((APTR)page,4096,(attrs & ~MEMATTRF_RW_MASK) | MEMATTRF_READ_WRITE);
++			memcpy ((void *)addr,t.old,4);
++			IExec->CacheClearE ((APTR)addr,4,CACRF_ClearI);
++			if (readonly)
++				IMMU->SetMemoryAttrs ((APTR)page,4096,attrs);
++			count++;
++		}
++
++		if (user_stack)
++			IExec->UserState (user_stack);
++	}
++
++	if (count)
++		IExec->DebugPrintF ("[GDB] %s: %ld breakpoints were still in the code of the program: taken out\n",__func__,(long)count);
++	placed_traps.clear ();
++}
++
+ /* Give the pages their attributes back.  The program is still loaded, and none
+    of its tasks is suspended inside the system.  */
+ void
+@@ -1796,7 +1868,7 @@ ppc_amigaos_nat_target::close_code ()
+ 		APTR user_stack = IExec->SuperState ();
+ 
+ 		for (code_page &p : code_pages)
+-			if (p.changed)
++			if (p.changed && !(IMMU->GetMemoryAttrs ((APTR)p.addr,0) & MEMATTRF_NOT_MAPPED))
+ 				IMMU->SetMemoryAttrs ((APTR)p.addr,4096,p.attrs);
+ 
+ 		if (user_stack)
+@@ -1917,7 +1989,8 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 
+ 							free_message (debuggerMessage);
+ 							main_alive = false;
+-							forget_code ();
++							restore_left_traps ();
++							close_code ();
+ 
+ 							return main_ptid;
+ 						}
+@@ -2021,6 +2094,23 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 		{
+ 			IExec->DebugPrintF("[GDB] %s received SIGBREAKF_CTRL_D\n",__func__);
+ 
++			/* GDB gives the program up.  One that it has started is ended when
++			   GDB exits.  One that it has attached to lives on: nothing of
++			   GDB's may stay in it, as with detach.  */
++			if (!amigaos_death_message && main_alive)
++			{
++				struct Task *task = main_task ();
++
++				stop_all_but (NULL);
++				guard_off ();
++				restore_left_traps ();
++				close_code ();
++				release_tasks (false);
++				main_alive = false;
++				IDebug->AddDebugHook (task,NULL);
++				IExec->RestartTask (task,0);
++			}
++
+ 			ourstatus->set_exited (0);
+ 
+ 			return main_ptid;
+@@ -2837,6 +2927,7 @@ ppc_amigaos_nat_target::detach (inferior *inf, int from_tty)
+ 
+ 	target_announce_detach (from_tty);
+ 	guard_off ();
++	remove_breakpoints_inf (inf);
+ 
+ 	/* It ends without us now, but we have to wait for that when GDB quits */
+ 	if (amigaos_death_message)
+-- 
+2.53.0
+
