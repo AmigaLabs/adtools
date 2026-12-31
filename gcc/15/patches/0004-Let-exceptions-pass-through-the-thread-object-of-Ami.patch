@@ -1,0 +1,86 @@
+From c0f4ba3713b6c2418d6507b73a92ae84f3393dc1 Mon Sep 17 00:00:00 2001
+From: Ilia Sharin <isharin@gmail.com>
+Date: Thu, 31 Dec 2026 01:07:28 -0500
+Subject: [PATCH 4/5] Let exceptions pass through the thread object of AmigaOS
+
+With DWARF exceptions a program ended with "terminate called" when the
+function that std::call_once() calls threw: the exception has to pass
+__gthread_once() in gthr-amigaos-*.o.
+
+That file was compiled without unwind tables of its own.  And it was linked
+before crtbegin.o, where the list begins that the startup code gives to the
+unwinder, so its tables were not in it.
+
+gcc/
+	* config/rs6000/amigaos.h (LINK_SPEC): Move the thread object from here...
+	(STARTFILE_SPEC): ...to here, after crtbegin.o.
+
+libgcc/
+	* config/rs6000/t-amigaos (gthr-amigaos-%.o): Add -fexceptions.
+---
+ gcc/config/rs6000/amigaos.h    | 6 ++++--
+ libgcc/config/rs6000/t-amigaos | 3 ++-
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 802d22903609042c3aef95233eb2344ef135b368..1479b2a620c320ffe7954000eafe9d996db88f9c 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -318,13 +318,13 @@ mcrt=default|!mcrt=*: %{mcrt=default|!nostdinc: %(cpp_amiga_default)}; \
+ --defsym __amigaos4__=1 \
+ --eh-frame-hdr \
+ %{!shared: %{!use-dynld: -Bstatic}} \
+ -q -d %{h*} %{v:-V} %{G*} \
+ %{Wl,*:%*} %{YP,*} %{R*} \
+ %{Qy:} %{!Qn:-Qy} \
+-%(link_thread) %(link_shlib) %(link_text) \
++%(link_shlib) %(link_text) \
+ %{mbaserel: %{msdata|msdata=default|msdata=sysv: %e-mbaserel and -msdata options are incompatible}} \
+ %{mcrt=clib2|mcrt=clib2-ts: %(link_clib2); \
+ mcrt=clib4: %(link_clib4); \
+ mcrt=ixemul: %(link_ixemul); \
+ mcrt=libnix: %(link_libnix); \
+ mcrt=newlib: %(link_newlib); \
+@@ -344,21 +344,23 @@ mcrt=default|!mcrt=*: %(link_amiga_default); \
+ #define LINK_SHLIB "\
+ %{shared:-shared -dy --defsym __dynld_version__=1} %{!shared: %{static:-static}} %{use-dynld: -dy}"
+ 
+ #define LINK_THREAD "\
+ %s%{athread=native:gthr-amigaos-native.o;athread=single:gthr-amigaos-single.o;athread=pthread:gthr-amigaos-pthread.o}"
+ 
++/* The thread object comes after crtbegin.o: the unwinder is told only of the tables from there on.  */
+ #undef STARTFILE_SPEC
+ #define STARTFILE_SPEC "\
+ %{mcrt=clib2|mcrt=clib2-ts: %(startfile_clib2); \
+ mcrt=clib4: %(startfile_clib4); \
+ mcrt=ixemul: %(startfile_ixemul); \
+ mcrt=libnix: %(startfile_libnix); \
+ mcrt=newlib: %(startfile_newlib); \
+ mcrt=default|!mcrt=*: %(startfile_amiga_default); \
+-: %eInvalid C runtime library}"
++: %eInvalid C runtime library} \
++%(link_thread)"
+ 
+ #undef ENDFILE_SPEC
+ #define ENDFILE_SPEC "\
+ %{mcrt=clib2|mcrt=clib2-ts: %(endfile_clib2); \
+ mcrt=clib4: %(endfile_clib4); \
+ mcrt=ixemul: %(endfile_ixemul); \
+diff --git a/libgcc/config/rs6000/t-amigaos b/libgcc/config/rs6000/t-amigaos
+index fa9d22e72161436c81f6a9f687ddaa752f01a966..0cafcb484ee1313dde07aa9f1aa0a5e2104829ee 100644
+--- a/libgcc/config/rs6000/t-amigaos
++++ b/libgcc/config/rs6000/t-amigaos
+@@ -43,8 +43,9 @@ SHLIB_INSTALL = \
+ 	$(mkinstalldirs) $(DESTDIR)$(inst_libdir); \
+ 	$(INSTALL_DATA) $(SHLIB_DIR)/$(SHLIB_SONAME) \
+ 	  $(DESTDIR)$(inst_libdir)/libgcc$(SHLIB_EXT);
+ 
+ EXTRA_PARTS += gthr-amigaos-native.o gthr-amigaos-single.o gthr-amigaos-pthread.o
+ 
++# An exception of the function that std::call_once() calls passes __gthread_once()
+ gthr-amigaos-%.o: $(srcdir)/gthr-amigaos-%.c $(srcdir)/gthr-amigaos.h
+-	$(gcc_compile) -c $<
++	$(gcc_compile) -fexceptions -c $<
+-- 
+2.56.1
+

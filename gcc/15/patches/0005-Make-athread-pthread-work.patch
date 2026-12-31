@@ -1,0 +1,617 @@
+From 9ba882f0a274996a2c57d6a21307b9d966f52a43 Mon Sep 17 00:00:00 2001
+From: Ilia Sharin <isharin@gmail.com>
+Date: Thu, 31 Dec 2026 01:07:28 -0500
+Subject: [PATCH 5/5] Make -athread=pthread work
+
+The driver and the makefile name gthr-amigaos-pthread.o, but the source was
+called gthr-amigaos-posix.c, so there was no such object.  It did not compile
+either: a pthread_once_t and a pthread_cond_t do not fit into their types.
+
+The types stay as they are, because they are part of the ABI: a condition is
+a pointer to a pthread_cond_t on the heap, and once is done by itself.  The
+timed locks are there too.  Without pthread.h (newlib, clib2) the object is
+empty.
+
+gcc/
+	* config/rs6000/amigaos.h (LIB_SPEC): Link libpthread for
+	-athread=pthread.
+
+libgcc/
+	* gthr-amigaos-posix.c: Remove.
+	* gthr-amigaos-pthread.c: New file.
+---
+ gcc/config/rs6000/amigaos.h   |   2 +-
+ libgcc/gthr-amigaos-posix.c   | 233 -------------------------
+ libgcc/gthr-amigaos-pthread.c | 320 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 321 insertions(+), 234 deletions(-)
+ delete mode 100644 libgcc/gthr-amigaos-posix.c
+ create mode 100644 libgcc/gthr-amigaos-pthread.c
+
+diff --git a/gcc/config/rs6000/amigaos.h b/gcc/config/rs6000/amigaos.h
+index 1479b2a620c320ffe7954000eafe9d996db88f9c..33b43b7d0b076b731f1883cbe64d0a8273b76e17 100644
+--- a/gcc/config/rs6000/amigaos.h
++++ b/gcc/config/rs6000/amigaos.h
+@@ -369,13 +369,13 @@ mcrt=newlib: %(endfile_newlib); \
+ mcrt=default|!mcrt=*: %(endfile_amiga_default); \
+ : %eInvalid C runtime library}"
+ 
+ /* patch 0039: pthread support in LIB_SPEC */
+ #undef LIB_SPEC
+ #define LIB_SPEC "\
+---start-group %{pthread:-lpthread} -lc --end-group"
++--start-group %{pthread|athread=pthread:-lpthread} -lc --end-group"
+ 
+ #undef TARGET_DEFAULT
+ #define TARGET_DEFAULT 0
+ 
+ #undef SUBTARGET_EXTRA_SPECS
+ #define SUBTARGET_EXTRA_SPECS \
+diff --git a/libgcc/gthr-amigaos-posix.c b/libgcc/gthr-amigaos-posix.c
+deleted file mode 100644
+index e3911780750d774aa4301454a23f7d8f3a122eb6..0000000000000000000000000000000000000000
+--- a/libgcc/gthr-amigaos-posix.c
++++ /dev/null
+@@ -1,233 +0,0 @@
+-/**
+- * This is the posix.libraray-based implementation of gcc threads abstraction.
+- */
+-
+-#include "gthr-amigaos.h"
+-
+-#include <pthread.h>
+-#include <proto/exec.h>
+-
+-#ifdef __cplusplus
+-extern "C"
+-{
+-#endif
+-
+-/******************************************************************************/
+-
+-typedef struct
+-{
+-  union
+-  {
+-    __gthread_once_t gonce;
+-    pthread_once_t ponce;
+-  } u;
+-} __internal_gthread_once_t;
+-
+-typedef struct
+-{
+-  union
+-  {
+-    __gthread_mutex_t gmutex;
+-    pthread_mutex_t pmutex;
+-  } u;
+-} __internal_gthread_mutex_t;
+-
+-typedef struct
+-{
+-  union
+-  {
+-    __gthread_cond_t gcond;
+-    pthread_cond_t pcond;
+-  } u;
+-} __internal_gthread_cond_t;
+-
+-
+-/******************************************************************************/
+-
+-#include "gthr-amigaos-asserts.h"
+-
+-/******************************************************************************/
+-
+-int
+-__gthread_active_p (void)
+-{
+-  /* Thread-system is always active as we have to be explicitly linked to the
+-   * final binary.
+-   */
+-  return 1;
+-}
+-
+-int
+-__gthread_once (__gthread_once_t *__once, void (*__func) (void))
+-{
+-  __internal_gthread_once_t *once = (__internal_gthread_once_t *)__once;
+-
+-  if (__gthread_active_p ())
+-    return pthread_once (&once->u.ponce, __func);
+-  else
+-    return -1;
+-}
+-
+-int
+-__gthread_key_create (__gthread_key_t *__key, void (*__func) (void *))
+-{
+-  int err;
+-  pthread_key_t key;
+-
+-  if ((err = pthread_key_create (&key, __func)))
+-    return err;
+-  __key->id = key;
+-  return 0;
+-}
+-
+-int
+-__gthread_key_delete (__gthread_key_t __key)
+-{
+-  return pthread_key_delete (__key.id);
+-}
+-
+-void *
+-__gthread_getspecific (__gthread_key_t __key)
+-{
+-  return pthread_getspecific (__key.id);
+-}
+-
+-int
+-__gthread_setspecific (__gthread_key_t __key, const void *__v)
+-{
+-  return pthread_setspecific (__key.id, __v);
+-}
+-
+-int
+-__gthread_mutex_init (__gthread_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  return pthread_mutex_init (&mx->u.pmutex, 0);
+-}
+-
+-int
+-__gthread_mutex_destroy (__gthread_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  return pthread_mutex_destroy (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_mutex_lock (__gthread_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  return pthread_mutex_lock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_mutex_trylock (__gthread_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  return pthread_mutex_trylock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_mutex_unlock (__gthread_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  return pthread_mutex_unlock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_recursive_mutex_init (__gthread_recursive_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-
+-  pthread_mutexattr_t attr;
+-  int err;
+-
+-  if ((err = pthread_mutexattr_init (&attr)))
+-    return err;
+-  if ((err = pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE)))
+-    goto bailout;
+-  if ((err = pthread_mutex_init (&mx->u.pmutex, &attr)))
+-    goto bailout;
+-  return pthread_mutexattr_destroy (&attr);
+-bailout:
+-  pthread_mutexattr_destroy (&attr);
+-  return err;
+-}
+-
+-int
+-__gthread_recursive_mutex_lock (__gthread_recursive_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-  return pthread_mutex_lock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_recursive_mutex_trylock (__gthread_recursive_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-  return pthread_mutex_trylock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_recursive_mutex_unlock (__gthread_recursive_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-  return pthread_mutex_unlock (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_recursive_mutex_destroy (__gthread_recursive_mutex_t *__mutex)
+-{
+-  __internal_gthread_mutex_t *mx = (__internal_gthread_mutex_t *)__mutex;
+-  return pthread_mutex_destroy (&mx->u.pmutex);
+-}
+-
+-int
+-__gthread_create (__gthread_t *thread, void *(*func) (void*), void *args)
+-{
+-  int err;
+-  pthread_t pthread;
+-
+-  if ((err =  pthread_create (&pthread, NULL, func, args)))
+-    return err;
+-  *thread = pthread;
+-  return 0;
+-}
+-
+-int
+-__gthread_join (__gthread_t thread, void **value_ptr)
+-{
+-  return pthread_join (thread, value_ptr);
+-}
+-
+-int
+-__gthread_detach (__gthread_t thread)
+-{
+-  return pthread_detach (thread);
+-}
+-
+-int
+-__gthread_equal (__gthread_t t1, __gthread_t t2)
+-{
+-  return pthread_equal (t1, t2);
+-}
+-
+-__gthread_t __gthread_self (void)
+-{
+-  return pthread_self ();
+-}
+-
+-int
+-__gthread_yield (void)
+-{
+-  IExec->Reschedule();
+-  return 0;
+-}
+-
+-#ifdef __cplusplus
+-}
+-#endif
+\ No newline at end of file
+diff --git a/libgcc/gthr-amigaos-pthread.c b/libgcc/gthr-amigaos-pthread.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..07e6ae08afaef8af8b8032f64788727509f0c851
+--- /dev/null
++++ b/libgcc/gthr-amigaos-pthread.c
+@@ -0,0 +1,320 @@
++/* Threads of AmigaOS programs on top of the C library's pthreads
++   (-athread=pthread).
++
++   A pthread_cond_t and a pthread_once_t do not fit into __gthread_cond_t and
++   __gthread_once_t.  Those types are part of the ABI: libstdc++ is built with
++   them, and all three -athread variants share them.  So a condition is a
++   pointer to one on the heap, and once is done here.  */
++
++#if __has_include (<pthread.h>)
++
++#include "gthr-amigaos.h"
++
++#include <errno.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++/* An AmigaOS stack does not grow.  */
++#define THREAD_STACK_SIZE (512 * 1024)
++
++_Static_assert (sizeof (__gthread_mutex_t) >= sizeof (pthread_mutex_t), "__gthread_mutex_t not large enough!");
++_Static_assert (sizeof (__gthread_recursive_mutex_t) >= sizeof (pthread_mutex_t), "__gthread_recursive_mutex_t not large enough!");
++_Static_assert (sizeof (__gthread_cond_t) >= sizeof (pthread_cond_t *), "__gthread_cond_t not large enough!");
++_Static_assert (sizeof (__gthread_t) == sizeof (pthread_t), "__gthread_t is no pthread_t!");
++
++#define MUTEX(m) ((pthread_mutex_t *) (void *) (m))
++#define COND(c) (*(pthread_cond_t **) (void *) (c))
++
++/* With DWARF exceptions the startup code registers the unwind tables, which
++   takes a mutex, before the constructors, and takes them out again after the
++   destructors.  libpthread is not ready then, or no longer, and there is only
++   one task.  libpthread of clib4 has the priority 50, so these run inside.
++   A mutex that was not initialized is a static one to pthreads.  */
++#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
++static int pthreads_ready;
++static void __attribute__ ((constructor (51), used))
++pthreads_begin (void)
++{
++  pthreads_ready = 1;
++}
++static void __attribute__ ((destructor (51), used))
++pthreads_end (void)
++{
++  pthreads_ready = 0;
++}
++#define ALONE() (!pthreads_ready)
++
++static struct timespec
++timespec_of (const __gthread_time_t *time)
++{
++  struct timespec ts;
++
++  ts.tv_sec = time->seconds;
++  ts.tv_nsec = time->nanoseconds;
++  return ts;
++}
++
++int
++__gthread_active_p (void)
++{
++  /* The program was linked with this file on purpose.  */
++  return 1;
++}
++
++/* data1 is 0 before the call, 1 during it and 2 after it.  */
++
++int
++__gthread_once (__gthread_once_t *once, void (*func) (void))
++{
++  for (;;)
++    {
++      int seen = 0;
++
++      if (__atomic_compare_exchange_n (&once->data1, &seen, 1, 0,
++				       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++	{
++	  func ();
++	  __atomic_store_n (&once->data1, 2, __ATOMIC_RELEASE);
++	  return 0;
++	}
++      if (seen == 2)
++	return 0;
++      usleep (1000);
++    }
++}
++
++/* FUNC was left by an exception: the next caller tries again.  */
++
++void
++__gthread_once_unlock (__gthread_once_t *once)
++{
++  __atomic_store_n (&once->data1, 0, __ATOMIC_RELEASE);
++}
++
++int
++__gthread_key_create (__gthread_key_t *key, void (*destroy) (void *))
++{
++  pthread_key_t k;
++  int err = pthread_key_create (&k, destroy);
++
++  if (err == 0)
++    key->id = k;
++  return err;
++}
++
++int
++__gthread_key_delete (__gthread_key_t key)
++{
++  return pthread_key_delete (key.id);
++}
++
++void *
++__gthread_getspecific (__gthread_key_t key)
++{
++  return pthread_getspecific (key.id);
++}
++
++int
++__gthread_setspecific (__gthread_key_t key, const void *value)
++{
++  return pthread_setspecific (key.id, value);
++}
++
++int
++__gthread_mutex_init (__gthread_mutex_t *mutex)
++{
++  return ALONE () ? 0 : pthread_mutex_init (MUTEX (mutex), NULL);
++}
++
++int
++__gthread_mutex_destroy (__gthread_mutex_t *mutex)
++{
++  return pthread_mutex_destroy (MUTEX (mutex));
++}
++
++int
++__gthread_mutex_lock (__gthread_mutex_t *mutex)
++{
++  return ALONE () ? 0 : pthread_mutex_lock (MUTEX (mutex));
++}
++
++int
++__gthread_mutex_trylock (__gthread_mutex_t *mutex)
++{
++  return pthread_mutex_trylock (MUTEX (mutex));
++}
++
++int
++__gthread_mutex_timedlock (__gthread_mutex_t *mutex,
++			   const __gthread_time_t *abs_timeout)
++{
++  const struct timespec ts = timespec_of (abs_timeout);
++
++  return pthread_mutex_timedlock (MUTEX (mutex), &ts);
++}
++
++int
++__gthread_mutex_unlock (__gthread_mutex_t *mutex)
++{
++  return ALONE () ? 0 : pthread_mutex_unlock (MUTEX (mutex));
++}
++
++int
++__gthread_recursive_mutex_init (__gthread_recursive_mutex_t *mutex)
++{
++  pthread_mutexattr_t attr;
++  int err = pthread_mutexattr_init (&attr);
++
++  if (err != 0)
++    return err;
++  err = pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
++  if (err == 0)
++    err = pthread_mutex_init (MUTEX (mutex), &attr);
++  pthread_mutexattr_destroy (&attr);
++  return err;
++}
++
++int
++__gthread_recursive_mutex_destroy (__gthread_recursive_mutex_t *mutex)
++{
++  return pthread_mutex_destroy (MUTEX (mutex));
++}
++
++int
++__gthread_recursive_mutex_lock (__gthread_recursive_mutex_t *mutex)
++{
++  return pthread_mutex_lock (MUTEX (mutex));
++}
++
++int
++__gthread_recursive_mutex_trylock (__gthread_recursive_mutex_t *mutex)
++{
++  return pthread_mutex_trylock (MUTEX (mutex));
++}
++
++int
++__gthread_recursive_mutex_timedlock (__gthread_recursive_mutex_t *mutex,
++				     const __gthread_time_t *abs_timeout)
++{
++  const struct timespec ts = timespec_of (abs_timeout);
++
++  return pthread_mutex_timedlock (MUTEX (mutex), &ts);
++}
++
++int
++__gthread_recursive_mutex_unlock (__gthread_recursive_mutex_t *mutex)
++{
++  return pthread_mutex_unlock (MUTEX (mutex));
++}
++
++/* std::condition_variable cannot report that there is no memory.  */
++
++int
++__gthread_cond_init (__gthread_cond_t *cond)
++{
++  pthread_cond_t *made = malloc (sizeof *made);
++
++  if (made == NULL || pthread_cond_init (made, NULL) != 0)
++    abort ();
++  COND (cond) = made;
++  return 0;
++}
++
++int
++__gthread_cond_destroy (__gthread_cond_t *cond)
++{
++  int err = pthread_cond_destroy (COND (cond));
++
++  free (COND (cond));
++  COND (cond) = NULL;
++  return err;
++}
++
++int
++__gthread_cond_signal (__gthread_cond_t *cond)
++{
++  return pthread_cond_signal (COND (cond));
++}
++
++int
++__gthread_cond_broadcast (__gthread_cond_t *cond)
++{
++  return pthread_cond_broadcast (COND (cond));
++}
++
++int
++__gthread_cond_wait (__gthread_cond_t *cond, __gthread_mutex_t *mutex)
++{
++  return pthread_cond_wait (COND (cond), MUTEX (mutex));
++}
++
++int
++__gthread_cond_wait_recursive (__gthread_cond_t *cond,
++			       __gthread_recursive_mutex_t *mutex)
++{
++  return pthread_cond_wait (COND (cond), MUTEX (mutex));
++}
++
++int
++__gthread_cond_timedwait (__gthread_cond_t *cond, __gthread_mutex_t *mutex,
++			  const __gthread_time_t *abs_timeout)
++{
++  const struct timespec ts = timespec_of (abs_timeout);
++
++  return pthread_cond_timedwait (COND (cond), MUTEX (mutex), &ts);
++}
++
++int
++__gthread_create (__gthread_t *thread, void *(*func) (void *), void *args)
++{
++  pthread_attr_t attr;
++  int err = pthread_attr_init (&attr);
++
++  if (err != 0)
++    return err;
++  err = pthread_attr_setstacksize (&attr, THREAD_STACK_SIZE);
++  if (err == 0)
++    err = pthread_create ((pthread_t *) thread, &attr, func, args);
++  pthread_attr_destroy (&attr);
++  return err;
++}
++
++int
++__gthread_join (__gthread_t thread, void **value_ptr)
++{
++  return pthread_join (thread, value_ptr);
++}
++
++int
++__gthread_detach (__gthread_t thread)
++{
++  return pthread_detach (thread);
++}
++
++int
++__gthread_equal (__gthread_t t1, __gthread_t t2)
++{
++  return pthread_equal (t1, t2);
++}
++
++__gthread_t
++__gthread_self (void)
++{
++  return pthread_self ();
++}
++
++int
++__gthread_yield (void)
++{
++  return sched_yield ();
++}
++
++#else
++
++/* A C library without pthreads: a program that asks for them does not link.  */
++extern int __gthread_no_pthreads_in_this_c_library;
++
++#endif
+-- 
+2.56.1
+
