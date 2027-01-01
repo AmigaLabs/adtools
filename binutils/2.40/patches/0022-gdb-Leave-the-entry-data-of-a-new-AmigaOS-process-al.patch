@@ -1,0 +1,100 @@
+From c0182a2f8f680135ec7a606011a4235fd4e09369 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:42:55 +0000
+Subject: [PATCH 22/23] gdb: Leave the entry data of a new AmigaOS process
+ alone
+
+Patch 0018 gives each new process of the program an entry code of
+GDB's, where the process waits while the program is stopped.  It also
+replaced the entry data of the process with a pointer of GDB's own.  A
+program can pass something to its new process in NP_EntryData, and the
+process reads it with GetEntryData(): clib4's pthread_create() passes
+the message that the new thread answers.  Every such thread got GDB's
+pointer in place of its message, faulted at its start and wrote into
+GDB's data, and GDB crashed after it.
+
+The entry code now gets the entry data that the program has set and
+hands them on, and finds GDB's data through a pointer of its own.
+
+Patch 0022 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 19 +++++++++----------
+ 1 file changed, 9 insertions(+), 10 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 2af92887..8ff20e04 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -106,7 +106,6 @@ struct amigaos_debug_hook_data
+        processes that wait at the gate.  */
+     volatile int32		stopped;
+     VOID				(*entry_code[MAX_TASKS]) ();
+-    int32				entry_data[MAX_TASKS];
+     struct Task			*volatile gate_waits[MAX_TASKS];
+ };
+ 
+@@ -269,7 +268,11 @@ struct KernelDebugMessage
+ };
+ 
+ static VOID amigaos_debug_suspend ( struct Hook *amigaos_debug_hook );
+-static VOID amigaos_child_gate (class ppc_amigaos_nat_target *target);
++static VOID amigaos_child_gate (int32 entry_data);
++/* The gate is called with the entry data of the process, which stay what the
++   program has set: the process can ask DOS for them.  So the gate finds
++   the target here.  */
++static class ppc_amigaos_nat_target *volatile amigaos_gate_target;
+ /* The new process, once it waits to be started by GDB */
+ static struct Task * volatile amigaos_start_waits;
+ static VOID amigaos_debug_kill ( int32 return_code,struct debugger_message *dmsg );
+@@ -3438,12 +3441,12 @@ VOID amigaos_debug_suspend( struct Hook *amigaos_debug_hook )
+    stopped the process waits here, where it owns nothing of the system.  It is
+    not suspended for good there: GDB couldn't hold it at any later place
+    before the program's code, because nothing tells where that begins.  */
+-VOID amigaos_child_gate (class ppc_amigaos_nat_target *target)
++VOID amigaos_child_gate (int32 entry_data)
+ {
++	class ppc_amigaos_nat_target *target = amigaos_gate_target;
+ 	struct amigaos_debug_hook_data *data = &target->amigaos_debug_hook_data;
+ 	struct Task *current = IExec->FindTask (NULL);
+ 	VOID (*code) () = NULL;
+-	int32 arg = 0;
+ 	int slot = -1;
+ 
+ 	IExec->MutexObtain (data->tasks_mutex);
+@@ -3451,10 +3454,7 @@ VOID amigaos_child_gate (class ppc_amigaos_nat_target *target)
+ 		if (data->tasks[i] == current)
+ 			slot = i;
+ 	if (slot >= 0)
+-	{
+ 		code = data->entry_code[slot];
+-		arg = data->entry_data[slot];
+-	}
+ 	IExec->MutexRelease (data->tasks_mutex);
+ 
+ 	while (slot >= 0 && data->stopped)
+@@ -3474,7 +3474,7 @@ VOID amigaos_child_gate (class ppc_amigaos_nat_target *target)
+ 	}
+ 
+ 	if (code)
+-		((VOID (*) (int32))code) (arg);
++		((VOID (*) (int32))code) (entry_data);
+ }
+ 
+ /* Ask the child processes of process PARENT to end.  */
+@@ -3559,9 +3559,8 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 						struct Process *process = (struct Process *)currentTask;
+ 
+ 						data->entry_code[slot] = process->pr_EntryCode;
+-						data->entry_data[slot] = process->pr_EntryData;
++						amigaos_gate_target = ppc_amigaos_nat_target;
+ 						process->pr_EntryCode = (VOID (*)())amigaos_child_gate;
+-						process->pr_EntryData = (int32)ppc_amigaos_nat_target;
+ 					}
+ 				}
+ 				IExec->MutexRelease (data->tasks_mutex);
+-- 
+2.53.0
+
