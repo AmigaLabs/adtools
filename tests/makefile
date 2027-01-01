@@ -13,7 +13,8 @@ TESTS = \
 	test-std-string \
 	test-thread \
 	test-wchar \
-	test-pthread-option
+	test-pthread-option \
+	test-athread-pthread
 
 all: $(TESTS)
 
@@ -42,6 +43,10 @@ test-wchar: test-wchar.cpp
 
 test-pthread-option: test-pthread-option.c
 	$(CC) -o $@ $< -pthread -mcrt=clib4
+
+# A clib4 whose libpthread is ready before the constructors of libstdc++
+test-athread-pthread: test-athread-pthread.cpp
+	$(CPP) -std=c++11 -mcrt=clib4 -athread=pthread $< -o $@
 
 test-tls: test-tls.cpp
 	$(CPP) -g $< -o $@ ../gcc/repo/libgcc/gthr-amigaos-native.c -Wl,--cref -Wl,-M=$@.map
