@@ -1,0 +1,72 @@
+From 2f2f3a86cd4765ee31217e80cb36e3fd49ccfa00 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 06:18:02 +0000
+Subject: [PATCH 26/26] gdb: End an AmigaOS process that waits at the gate with
+ the others
+
+While the program is stopped, a process that it has just made waits in
+GDB's entry code (patch 0018).  When GDB then ended the program, it
+ended the other tasks first and opened the gate afterwards: the new
+process entered the program while the main task was ending, and could
+wait for ever for something the main task held.  With clib4's pthreads
+GDB then never returned from "kill" or from its exit, when the program
+had stopped while it was making its threads.
+
+If a process waits at the gate, the gate is opened first now, and the
+process gets a moment to enter the program, so that it is ended like
+the others.  Without such a process nothing changes.
+
+Patch 0026 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 9fd0dc12..d1194f40 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -2862,7 +2862,38 @@ ppc_amigaos_nat_target::end_process ()
+ 	   threads when the program ends.  */
+ 	remove_breakpoints_inf (current_inferior ());
+ 	if (inferior_entered)
++	{
++		/* A new process that waits at the gate has no place in the program
++		   yet, so end_tasks () can't end it; let go afterwards, it would
++		   start its work while the program ends around it, and can wait
++		   for ever for what the main task held.  It goes on now and is
++		   ended with the others.  */
++		struct Task *waiters[MAX_TASKS];
++		int count = 0;
++
++		for (int i = 0; i < MAX_TASKS; i++)
++			if (amigaos_debug_hook_data.gate_waits[i])
++				waiters[count++] = amigaos_debug_hook_data.gate_waits[i];
++		if (count)
++			open_gate ();
++
++		/* guard_off () has suspended one that the guard had let run there */
++		IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++		for (int i = 0; i < count; i++)
++		{
++			bool listed = false;
++
++			for (int k = 0; k < MAX_TASKS && !listed; k++)
++				listed = amigaos_debug_hook_data.tasks[k] == waiters[i];
++			if (listed && !task_trapped (waiters[i]) && waiters[i]->tc_State == TS_SUSPENDED)
++				IExec->RestartTask (waiters[i],0);
++		}
++		IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++		if (count)
++			IDOS->Delay (5);
++
+ 		end_tasks ();
++	}
+ 	release_tasks (true);
+ 
+ 	/* An earlier Ctrl-C was not for us */
+-- 
+2.53.0
+
