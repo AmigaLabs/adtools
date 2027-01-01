@@ -1,0 +1,39 @@
+From e08fd4dee2452c40b9176518cf9a94eff5298cbf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andrea=20Palmat=C3=A8?= <info@papersoft.it>
+Date: Fri, 1 Jan 2027 11:52:06 +0100
+Subject: [PATCH] Destroy thread_local objects without __cxa_atexit too
+
+The destructor of a thread_local object at namespace scope, or of a static
+member, was registered only with -fuse-cxa-atexit.  Without it, as on
+AmigaOS, nobody called it: the static destructors do not know of these
+objects.  __cxa_thread_atexit() is always there, and the objects inside a
+function use it already.
+
+gcc/cp/
+	* decl2.c (one_static_initialization_or_destruction): Register the
+	destructor of a thread_local object in any case.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ gcc/cp/decl2.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/gcc/cp/decl2.c b/gcc/cp/decl2.c
+index 3ea37e083..787e6bcaa 100644
+--- a/gcc/cp/decl2.c
++++ b/gcc/cp/decl2.c
+@@ -4107,8 +4107,9 @@ one_static_initialization_or_destruction (tree decl, tree init, bool initp)
+ 	}
+ 
+       /* If we're using __cxa_atexit, register a function that calls the
+-	 destructor for the object.  */
+-      if (flag_use_cxa_atexit)
++	 destructor for the object.  A thread_local object always has
++	 __cxa_thread_atexit, and no static destructor.  */
++      if (flag_use_cxa_atexit || CP_DECL_THREAD_LOCAL_P (decl))
+ 	finish_expr_stmt (register_dtor_fn (decl));
+     }
+   else
+-- 
+2.53.0
+
