@@ -1,0 +1,79 @@
+From 3c99bb0b88128d96106238fa25d4e4e8ddbe14d7 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 06:18:02 +0000
+Subject: [PATCH 24/26] gdb: Start an AmigaOS program with its own stack size
+
+GDB created the program's process without NP_StackSize, so the program
+got the stack size of GDB itself, and every process and thread that the
+program made inherited it in turn.  With the stack cookie of patch 0020
+that was 4 MB each.  Two things followed.  A program that needs more
+stack than it asks for ran well under GDB and crashed without it.  And
+on an AmigaOne X5000 the machine froze when GDB stopped a clib4 pthread
+program that was just making a thread: with the cookie in 10 of 29 runs,
+without it in 0 of 65.
+
+The program now gets the smallest stack that DOS gives a process, or
+what its own "$STACK:" cookie asks for if that is more, as the shell
+does it.  What the shell's Stack setting is can't be read in GDB: DOS
+puts the stack size of the running command in its place.
+
+GDB itself asks for 1 MB now instead of 4 MB.  The deepest use seen is
+80 KB, in a backtrace through a Rust program with 2 MB of debug
+information, and 35 to 49 KB in ordinary sessions.
+
+Patch 0024 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index caba44e8..5d892c7b 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -77,7 +77,7 @@ extern struct ElfIFace *IElf;
+ 
+ /* GDB needs far more stack than the 64 KB that a program can be started with:
+    reading the symbols of a large program overflows that.  DOS reads this.  */
+-extern "C" const char __attribute__((used)) amigaos_stack_cookie[] = "$STACK:4194304";
++extern "C" const char __attribute__((used)) amigaos_stack_cookie[] = "$STACK:1048576";
+ 
+ struct DebugIFace *IDebug = NULL;
+ struct MMUIFace *IMMU = NULL;
+@@ -3271,6 +3271,23 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 
+ 	amigaos_start_waits = NULL;
+ 
++	/* Without NP_StackSize the program inherits GDB's stack size, and its own
++	   processes and threads inherit it from the program: all of it each, see
++	   amigaos_stack_cookie.  Stopping a program that was just making a thread
++	   with such a stack has frozen an AmigaOne X5000, and a program that needs
++	   more stack than it asks for would never show it under GDB.  What the
++	   shell would give it can't be read here: DOS has put GDB's own size in
++	   its place.  So the program gets the smallest stack of DOS, or what
++	   its own stack cookie asks for, as the shell does it.  */
++	int32 stack_size = 0;
++	uint32 own_size = IDOS->FindSegmentStackSize ((BPTR)dmsg->seglist);
++
++	IDOS->DosControlTags (DC_MinProcStackR,&stack_size,TAG_END);
++	if (stack_size < 65536)
++		stack_size = 65536;
++	if (own_size > (uint32)stack_size && own_size <= 0x40000000)
++		stack_size = (int32)own_size;
++
+ 	dmsg->process = amigaos_debug_hook_data.current_process = IDOS->CreateNewProcTags(
+ 			NP_Seglist,										dmsg->seglist,
+ 			NP_FreeSeglist,									TRUE,
+@@ -3291,6 +3308,7 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 			NP_Error,										IDOS->ErrorOutput(),
+ 			NP_CloseError,									FALSE,
+ 			(exec_home ? NP_ProgramDir: TAG_IGNORE),		exec_home,
++			NP_StackSize,									stack_size,
+ 			TAG_DONE
+ 		);
+ 
+-- 
+2.53.0
+
