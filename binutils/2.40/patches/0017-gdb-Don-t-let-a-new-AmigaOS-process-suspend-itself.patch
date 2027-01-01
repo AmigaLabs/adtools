@@ -1,0 +1,95 @@
+From ae6ce2e8c194498f29da8f06ea0b30f098303428 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:37:22 +0000
+Subject: [PATCH] gdb: Don't let a new AmigaOS process suspend itself
+
+A program that GDB started could fault on an AmigaOne X5000 when it
+computed for some seconds without a call of the system: its task took a
+DSI or program exception inside the kernel's task switch, GDB showed a
+SIGSEGV or SIGTRAP at a kernel address, and sometimes the machine
+stopped.  Programs that call the system or stop often were not hit.
+
+The new process suspended itself at its start with SuspendTask (), and
+GDB restarted it.  A task that has done that is no longer switched
+safely there when it is preempted; a small program without GDB shows
+the same.  A task that another task has suspended is not affected, and
+neither is one that the system has suspended at an exception.
+
+So the new process now waits for a signal, and GDB suspends it from
+outside and sends the signal.  The first RestartTask () then lets it run
+into the program, as before.
+
+After an interruption the stopped task is now shown in the program and
+no longer at a kernel address.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 99877961..df7f9623 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -108,6 +108,8 @@ struct KernelDebugMessage
+ };
+ 
+ static VOID amigaos_debug_suspend ( struct Hook *amigaos_debug_hook );
++/* The new process, once it waits to be started by GDB */
++static struct Task * volatile amigaos_start_waits;
+ static VOID amigaos_debug_kill ( int32 return_code,struct debugger_message *dmsg );
+ static ULONG amigaos_debug_callback (struct Hook *, struct Task *, struct KernelDebugMessage *);
+ static int trap_to_signal(struct ExceptionContext *context, uint32 flags);
+@@ -2600,6 +2602,8 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 		IDOS->UnLock( exec_lock );
+ 	}
+ 
++	amigaos_start_waits = NULL;
++
+ 	dmsg->process = amigaos_debug_hook_data.current_process = IDOS->CreateNewProcTags(
+ 			NP_Seglist,										dmsg->seglist,
+ 			NP_FreeSeglist,									TRUE,
+@@ -2632,14 +2636,17 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 
+ 	amigaos_death_message = dmsg;
+ 
+-	/* It suspends itself.  Restarting it before that would do nothing, and it would
+-	   stay suspended.  */
+-	for (int i = 0; ((struct Task *)dmsg->process)->tc_State != TS_SUSPENDED; i++)
++	/* It waits in amigaos_debug_suspend ().  It is suspended there, with the
++	   signal that ends its wait already sent: the first RestartTask () then
++	   lets it run into the program.  */
++	for (int i = 0; amigaos_start_waits != (struct Task *)dmsg->process || ((struct Task *)dmsg->process)->tc_State != TS_WAIT; i++)
+ 	{
+ 		if (i == PROCESS_TIMEOUT)
+ 			error ("The new process doesn't start\n");
+ 		IDOS->Delay (1);
+ 	}
++	IExec->SuspendTask ((struct Task *)dmsg->process,0);
++	IExec->Signal ((struct Task *)dmsg->process,SIGF_SINGLE);
+ 
+ 	IDebug->AddDebugHook((struct Task *)amigaos_debug_hook_data.current_process,amigaos_debug_hook);
+ 	amigaos_debug_hook_used = true;
+@@ -2735,9 +2742,16 @@ VOID amigaos_debug_suspend( struct Hook *amigaos_debug_hook )
+ {
+ 	struct Task *current = IExec->FindTask (NULL);
+ 
+-	IExec->DebugPrintF("[GDB] %s inferiorer %p started by kernel, suspending myself and installing debug hook: %p\n",__func__,current,amigaos_debug_hook);
++	IExec->DebugPrintF("[GDB] %s inferiorer %p started by kernel, waits to be started by GDB, debug hook: %p\n",__func__,current,amigaos_debug_hook);
+ 	
+-	IExec->SuspendTask (current,0);
++	/* Not SuspendTask () on itself: on an AmigaOne X5000 a task that has
++	   suspended itself, and was restarted, can fault inside the kernel's task
++	   switch when it later computes for some seconds without a call of the
++	   system.  A task that another task has suspended doesn't.  So it waits,
++	   and GDB suspends it.  */
++	IExec->SetSignal (0,SIGF_SINGLE);
++	amigaos_start_waits = current;
++	IExec->Wait (SIGF_SINGLE);
+ 
+ 	IExec->DebugPrintF("[GDB] %s inferiorer %p started by gdb\n",__func__,current);
+ }
+-- 
+2.53.0
+

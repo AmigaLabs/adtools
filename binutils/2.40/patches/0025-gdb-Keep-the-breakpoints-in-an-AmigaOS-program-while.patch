@@ -1,0 +1,84 @@
+From 85107bc50e24576ec905249583bfa1ecc535326a Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 06:18:02 +0000
+Subject: [PATCH 25/26] gdb: Keep the breakpoints in an AmigaOS program while
+ held tasks run on
+
+While the program is stopped, the guard of patch 0018 lets a task run
+on that is held inside the system, so that it doesn't keep a lock.  A
+task with a frame in the program comes to its fence.  One without,
+such as a process that has not reached its code yet, has no fence and
+runs until the guard sees it in the program's code.  GDB has taken its
+breakpoints out for the stop by then, so such a task ran through them:
+a thread made just before a stop could miss every breakpoint.
+
+When GDB removes a breakpoint while the guard is on, the trap now
+stays in the code as a fence until the program runs again.  GDB reads
+the old contents there, as for the other fences.
+
+Patch 0025 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 5d892c7b..9fd0dc12 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -494,6 +494,14 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 				break;
+ 			}
+ 
++		/* The program is stopped and GDB takes its breakpoints out, but the
++		   guard can let a task run meanwhile that stands inside the system, and
++		   one with no frame in the program has no fence: it would run through
++		   this place unseen.  So the trap stays as a fence until the program
++		   runs again.  GDB reads the old contents there, see hide_fences ().  */
++		if (keep_trap (bp_tgt))
++			return 0;
++
+ 		return inf_child_target::remove_breakpoint (gdbarch,bp_tgt,reason);
+ 	}
+ 
+@@ -604,6 +612,22 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 			}
+ 	}
+ 
++	bool keep_trap (struct bp_target_info *bp_tgt)
++	{
++		const gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++		CORE_ADDR addr = bp_tgt->placed_address;
++
++		if (!guard_is_on () || bp_tgt->shadow_len != 4 || fence_at (addr) >= 0 || fence_count >= MAX_FENCES
++			|| !find_pc_section (addr) || !code_is_open (addr,4) || memcmp ((void *)(uint32)addr,trap,4))
++			return false;
++
++		memcpy (fences[fence_count].old,bp_tgt->shadow_contents,4);
++		fences[fence_count++].addr = addr;
++
++		return true;
++	}
++
++	bool guard_is_on ();
+ 	void fence_all (struct Task *stopped);
+ 	void take_arrivals ();
+ 	void guard_off ();
+@@ -1409,6 +1433,12 @@ ppc_amigaos_nat_target::take_arrivals ()
+ 
+ /* GDB is about to move the tasks itself: the guard stops, what it has let run
+    is held again, and the fences go.  */
++bool
++ppc_amigaos_nat_target::guard_is_on ()
++{
++	return amigaos_guard.on != 0;
++}
++
+ void
+ ppc_amigaos_nat_target::guard_off ()
+ {
+-- 
+2.53.0
+

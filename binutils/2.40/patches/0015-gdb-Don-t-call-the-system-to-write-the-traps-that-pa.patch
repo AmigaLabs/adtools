@@ -1,0 +1,362 @@
+From 6fb287c9ac849febabbbe086b3491109ebf51815 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:49:14 +0000
+Subject: [PATCH] gdb: Don't call the system to write the traps that park a
+ task on AmigaOS
+
+When a program with more than one task stops, a task that was caught
+inside a function of the system runs on to a trap at its return address
+in the program.  To write that trap, GDB asked the system for the memory
+attributes of the page and changed them, in supervisor state, while the
+task it had just suspended could stand inside the kernel.  On real
+hardware (AmigaOne X5000) that call sometimes never returned and the
+machine froze; under QEMU it has not been seen.
+
+- The pages of the program's code are made writable once, before the
+  program runs on for the first time, and get their old attributes back
+  when the program ends or GDB detaches.
+- The traps are then written with a plain copy and a cache flush: no
+  call to the system while a task is held where it was caught.
+- Memory inside these pages is read and written the same way.
+- The tasks are suspended and parked one after the other, not all
+  suspended first.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 214 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 191 insertions(+), 23 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index b1630acf..35975358 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -35,6 +35,8 @@
+ #include "gdbthread.h"
+ #include "frame-unwind.h"
+ #include "dwarf2/frame.h"
++#include <vector>
++#include <algorithm>
+ 
+ #include <proto/dos.h>
+ #include <proto/exec.h>
+@@ -326,6 +328,64 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	struct Task *strays[MAX_TASKS];
+ 	int stray_count = 0;
+ 
++	/* While a task of the program is suspended somewhere inside the system, GDB
++	   must not ask the kernel about memory, change page attributes or allocate
++	   memory: the task can hold what those calls need, and in supervisor state
++	   GDB then waits for it with the whole machine.  That is when the traps
++	   below are written.  So the pages of the program's code are made writable
++	   once, while every task stands at a safe place, and stay so as long as
++	   GDB has the program.  A trap is then a plain copy.  */
++	struct code_page
++	{
++		uint32 addr;
++		ULONG attrs;
++		bool changed;
++	};
++	std::vector<code_page> code_pages;
++	struct Task *code_owner = NULL;
++
++	void open_code ();
++	void close_code ();
++
++	void forget_code ()
++	{
++		code_pages.clear ();
++		code_owner = NULL;
++	}
++
++	bool code_is_open (CORE_ADDR addr,ULONGEST len)
++	{
++		if (!len || addr + len < addr)
++			return false;
++
++		for (CORE_ADDR page = addr & ~(CORE_ADDR)4095; page < addr + len; page += 4096)
++		{
++			size_t lo = 0, hi = code_pages.size ();
++
++			while (lo < hi)
++			{
++				size_t mid = (lo + hi) / 2;
++
++				if (code_pages[mid].addr < page)
++					lo = mid + 1;
++				else
++					hi = mid;
++			}
++			if (lo == code_pages.size () || code_pages[lo].addr != page)
++				return false;
++		}
++
++		return true;
++	}
++
++	/* Only for what code_is_open () has confirmed.  No call of the system.  */
++	void write_code (CORE_ADDR addr,const gdb_byte *buf,ULONGEST len)
++	{
++		memcpy ((void *)(uint32)addr,buf,len);
++		for (uint32 p = (uint32)addr & ~3; p < (uint32)(addr + len); p += 4)
++			__asm__ volatile ("dcbst 0,%0\n\tsync\n\ticbi 0,%0\n\tsync\n\tisync" : : "b" (p));
++	}
++
+ 	/* Where does TASK come back into the program?  0: it is in the program, or
+ 	   doesn't run its code at all.  */
+ 	CORE_ADDR task_home (struct Task *task)
+@@ -363,22 +423,24 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	{
+ 		CORE_ADDR addr = task_home (task);
+ 		gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
+-		ULONGEST len = 0;
+ 
+ 		if (!addr || home_count >= MAX_HOMES || home_at (addr) >= 0)
+ 			return false;
+ 
+ 		struct home *h = &homes[home_count];
+ 
+-		/* What is really there: target_read_memory () hides GDB's breakpoints */
+-		if (xfer_partial (TARGET_OBJECT_MEMORY,NULL,h->old,NULL,addr,4,&len) != TARGET_XFER_OK || len != 4)
++		/* This is called with TASK suspended inside the system: see code_page */
++		if (!code_is_open (addr,4))
+ 			return false;
+ 
++		/* What is really there: target_read_memory () hides GDB's breakpoints */
++		memcpy (h->old,(void *)(uint32)addr,4);
++
+ 		uint32 insn = (h->old[0] << 24) | (h->old[1] << 16) | (h->old[2] << 8) | h->old[3];
+ 
+ 		h->written = !((insn & 0xfc0007fe) == 0x7c000008 || (insn & 0xfc000000) == 0x0c000000);
+-		if (h->written && (xfer_partial (TARGET_OBJECT_MEMORY,NULL,NULL,trap,addr,4,&len) != TARGET_XFER_OK || len != 4))
+-			return false;
++		if (h->written)
++			write_code (addr,trap,4);
+ 
+ 		h->addr = addr;
+ 		h->owner = task;
+@@ -389,10 +451,8 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 
+ 	void clear_home (int i)
+ 	{
+-		ULONGEST len = 0;
+-
+ 		if (homes[i].written)
+-			xfer_partial (TARGET_OBJECT_MEMORY,NULL,NULL,homes[i].old,homes[i].addr,4,&len);
++			write_code (homes[i].addr,homes[i].old,4);
+ 		homes[i] = homes[--home_count];
+ 
+ 		/* The others that came there go on with the next resume: the
+@@ -506,6 +566,7 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 		{
+ 			/* We have only attached to it, so all we can do is ask */
+ 			remove_breakpoints_inf (current_inferior ());
++			close_code ();
+ 			release_tasks (true);
+ 			main_alive = false;
+ 			IDebug->AddDebugHook (task,NULL);
+@@ -804,7 +865,7 @@ void
+ ppc_amigaos_nat_target::stop_all_but (struct Task *task)
+ {
+ 	struct Task *main = main_task ();
+-	struct Task *running[MAX_TASKS + 1];
++	struct Task *done[MAX_TASKS];
+ 	int count = 0;
+ 
+ 	/* Traps of our own for a step are void: something else has happened */
+@@ -812,31 +873,47 @@ ppc_amigaos_nat_target::stop_all_but (struct Task *task)
+ 
+ 	/* Whether a task waits can't be read before it is suspended: it can wake up
+ 	   in between.  But every waiting task stands at the same place in the
+-	   kernel, which park () finds out.  Only the others go through park ().  */
++	   kernel, which park () finds out.  Only the others go through park ().
++
++	   One task at a time: a task that is suspended inside the system and not
++	   yet parked can hold what another one needs to get out of there.  */
+ 	if (main_alive && main != task && !task_trapped (main) && main->tc_State != TS_SUSPENDED)
+ 	{
+ 		IExec->SuspendTask (main,0);
+ 		if (!task_waits (main))
+-			running[count++] = main;
++			park (main);
+ 	}
+ 
+-	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
+-	for (int i = 0; i < MAX_TASKS; i++)
++	while (count < MAX_TASKS)
+ 	{
+-		struct Task *other = amigaos_debug_hook_data.tasks[i];
++		struct Task *next = NULL;
+ 
+-		if (other && other != task && !task_trapped (other) && other->tc_State != TS_SUSPENDED)
++		/* The hook needs the mutex, so not while a task is parked */
++		IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++		for (int i = 0; i < MAX_TASKS && !next; i++)
+ 		{
+-			IExec->SuspendTask (other,0);
+-			if (!task_waits (other))
+-				running[count++] = other;
++			struct Task *other = amigaos_debug_hook_data.tasks[i];
++			bool seen = false;
++
++			for (int j = 0; j < count; j++)
++				if (done[j] == other)
++					seen = true;
++
++			if (other && other != task && !seen && !task_trapped (other) && other->tc_State != TS_SUSPENDED)
++			{
++				IExec->SuspendTask (other,0);
++				next = other;
++			}
+ 		}
+-	}
+-	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++		IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++		if (!next)
++			break;
+ 
+-	/* Not under the mutex: the hook needs it */
+-	for (int i = 0; i < count; i++)
+-		park (running[i]);
++		done[count++] = next;
++		if (!task_waits (next))
++			park (next);
++	}
+ }
+ 
+ /* TASK was running when it was suspended.  Inside a function of the system it
+@@ -1073,11 +1150,88 @@ ppc_amigaos_nat_target::thread_name (thread_info *thr)
+ 	return name[0] ? name : NULL;
+ }
+ 
++/* Make the pages of the program's code writable, see code_page.  Only while
++   no task of the program is suspended inside the system.  */
++void
++ppc_amigaos_nat_target::open_code ()
++{
++	code_pages.clear ();
++	code_owner = main_task ();
++
++	if (!IMMU || !current_program_space)
++		return;
++
++	for (objfile *objf : current_program_space->objfiles ())
++	{
++		struct obj_section *osect;
++
++		if (objf->separate_debug_objfile_backlink)
++			continue;
++
++		ALL_OBJFILE_OSECTIONS (objf,osect)
++		{
++			if (osect->the_bfd_section->flags & SEC_CODE)
++				for (CORE_ADDR page = osect->addr () & ~(CORE_ADDR)4095; page < osect->endaddr () && page <= 0xfffff000ULL; page += 4096)
++					code_pages.push_back ({ (uint32)page,0,false });
++		}
++	}
++
++	std::sort (code_pages.begin (),code_pages.end (),[] (const code_page &a,const code_page &b) { return a.addr < b.addr; });
++	code_pages.erase (std::unique (code_pages.begin (),code_pages.end (),[] (const code_page &a,const code_page &b) { return a.addr == b.addr; }),code_pages.end ());
++
++	APTR user_stack = IExec->SuperState ();
++
++	for (code_page &p : code_pages)
++	{
++		p.attrs = IMMU->GetMemoryAttrs ((APTR)p.addr,0);
++		if (!(p.attrs & MEMATTRF_NOT_MAPPED) && (p.attrs & MEMATTRF_RW_MASK) == MEMATTRF_SUPER_RO_USER_RO)
++		{
++			IMMU->SetMemoryAttrs ((APTR)p.addr,4096,(p.attrs & ~MEMATTRF_RW_MASK) | MEMATTRF_READ_WRITE);
++			p.changed = true;
++		}
++	}
++
++	if (user_stack)
++		IExec->UserState (user_stack);
++
++	/* Only what can be written now */
++	code_pages.erase (std::remove_if (code_pages.begin (),code_pages.end (),[] (const code_page &p)
++		{ return (p.attrs & MEMATTRF_NOT_MAPPED) || (!p.changed && (p.attrs & MEMATTRF_RW_MASK) != MEMATTRF_READ_WRITE); }),code_pages.end ());
++
++	IExec->DebugPrintF ("[GDB] %s: %ld pages of code are writable now\n",__func__,(long)code_pages.size ());
++}
++
++/* Give the pages their attributes back.  The program is still loaded, and none
++   of its tasks is suspended inside the system.  */
++void
++ppc_amigaos_nat_target::close_code ()
++{
++	clear_homes ();
++
++	if (IMMU && !code_pages.empty ())
++	{
++		APTR user_stack = IExec->SuperState ();
++
++		for (code_page &p : code_pages)
++			if (p.changed)
++				IMMU->SetMemoryAttrs ((APTR)p.addr,4096,p.attrs);
++
++		if (user_stack)
++			IExec->UserState (user_stack);
++	}
++
++	forget_code ();
++}
++
+ void
+ ppc_amigaos_nat_target::resume (ptid_t ptid,int step,enum gdb_signal signal)
+ {
+ 	IExec->DebugPrintF("[GDB] %s ( step: %d, gdb_signal: %d, pid: %p, lwp: %p )\n",__func__,step,signal,(APTR)ptid.pid (),(APTR)ptid.lwp ());
+ 
++	/* Every task stands at a safe place now */
++	if (main_alive && code_owner != main_task ())
++		open_code ();
++
+ 	if (ptid == minus_one_ptid || ptid.is_pid ())
+ 	{
+ 		resumed_only = NULL;
+@@ -1177,6 +1331,7 @@ ppc_amigaos_nat_target::wait (ptid_t ptid, struct target_waitstatus *ourstatus,t
+ 
+ 							free_message (debuggerMessage);
+ 							main_alive = false;
++							forget_code ();
+ 
+ 							return main_ptid;
+ 						}
+@@ -1506,6 +1661,17 @@ ppc_amigaos_nat_target::xfer_partial (enum target_object object,const char *anne
+ 				   their own attributes.  */
+ 				const ULONGEST page = 4096;
+ 				ULONGEST done = 0;
++
++				if (code_is_open (offset,len))
++				{
++					if (readbuf)
++						memcpy (readbuf,(void *)(uint32)offset,len);
++					else
++						write_code (offset,writebuf,len);
++					*xfered_len = len;
++					return TARGET_XFER_OK;
++				}
++
+ 				APTR user_stack = IExec->SuperState();
+ 
+ 				while (done < len)
+@@ -1889,6 +2055,7 @@ ppc_amigaos_nat_target::process_ended (struct debugger_message *message)
+ 	/* The system can use the same code again when the program is started the next
+ 	   time, so don't leave breakpoints in there.  */
+ 	remove_breakpoints_inf (current_inferior ());
++	close_code ();
+ 
+ 	amigaos_death_message = NULL;
+ 	main_alive = false;
+@@ -2055,6 +2222,7 @@ ppc_amigaos_nat_target::detach (inferior *inf, int from_tty)
+ 		amigaos_death_message = NULL;
+ 	}
+ 
++	close_code ();
+ 	release_tasks (false);
+ 	main_alive = false;
+ 	IDebug->AddDebugHook (task,NULL);
+-- 
+2.53.0
+

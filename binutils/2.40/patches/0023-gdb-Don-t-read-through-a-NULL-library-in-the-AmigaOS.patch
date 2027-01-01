@@ -1,0 +1,81 @@
+From 900472c3adc2bce2365edf80dd1b4c050b8678db Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:42:55 +0000
+Subject: [PATCH 23/23] gdb: Don't read through a NULL library in the AmigaOS
+ debug hook
+
+The kernel calls the debug hook when the program opens or closes a
+library, and the hook prints the library's id string on the serial
+line.  The message can come without a library: it does in the first
+OpenDevice() of a unit of a network device.  The hook runs in the
+program's task, so the read through the NULL pointer was reported as a
+SIGSEGV of the program, at an address in GDB's own code.
+
+Patch 0023 for binutils 2.40.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index 8ff20e04..caba44e8 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -3523,6 +3523,19 @@ VOID amigaos_debug_kill( int32 return_code,struct debugger_message *dmsg )
+ 		IDOS->WaitForChildExit (0);
+ }
+ 
++/* The kernel's message can come without a library: seen for a program in the
++   first OpenDevice () of a device's unit.  The hook runs in the program's task,
++   so a read through the NULL pointer is a fault of the program.  */
++static const char *
++amigaos_library_id (struct Library *library)
++{
++	if (library == NULL)
++		return "(no library)";
++	if (library->lib_IdString == NULL)
++		return "(no id)";
++	return (const char *)library->lib_IdString;
++}
++
+ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct KernelDebugMessage *dbgmsg )
+ {
+ 	class ppc_amigaos_nat_target *ppc_amigaos_nat_target = (class ppc_amigaos_nat_target *)hook->h_Data;
+@@ -3656,7 +3669,7 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 		}
+ 		case DBHMT_OPENLIB:
+ 		{
+-			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_OPENLIB), Task opened library '%s'\n",currentTask,currentTask->tc_Node.ln_Name,(char*)dbgmsg->message.library->lib_IdString);
++			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_OPENLIB), Task opened library '%s'\n",currentTask,currentTask->tc_Node.ln_Name,amigaos_library_id (dbgmsg->message.library));
+ 
+ 			struct debugger_message *message = ppc_amigaos_nat_target->alloc_message ((struct Process *)currentTask);
+ 			if (!message) break;
+@@ -3672,7 +3685,7 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 		}
+ 		case DBHMT_CLOSELIB:
+ 		{
+-			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_CLOSELIB), Task closed library '%s'\n",currentTask,currentTask->tc_Node.ln_Name,(char*)dbgmsg->message.library->lib_IdString);
++			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_CLOSELIB), Task closed library '%s'\n",currentTask,currentTask->tc_Node.ln_Name,amigaos_library_id (dbgmsg->message.library));
+ 
+ 			struct debugger_message *message = ppc_amigaos_nat_target->alloc_message ((struct Process *)currentTask);
+ 			if (!message) break;
+@@ -3688,12 +3701,12 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 		}
+ 		case DBHMT_SHAREDOBJECTOPEN:
+ 		{
+-			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_SHAREDOBJECTOPEN), Task opened shared object '%s'\n",currentTask,currentTask->tc_Node.ln_Name,(char*)dbgmsg->message.library->lib_IdString);
++			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_SHAREDOBJECTOPEN), Task opened shared object '%s'\n",currentTask,currentTask->tc_Node.ln_Name,amigaos_library_id (dbgmsg->message.library));
+ 			break;
+ 		}
+ 		case DBHMT_SHAREDOBJECTCLOSE:
+ 		{
+-			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_SHAREDOBJECTCLOSE), Task closed shared object '%s'\n",currentTask,currentTask->tc_Node.ln_Name,(char*)dbgmsg->message.library->lib_IdString);
++			IExec->DebugPrintF ("[GDB] Task: %p ('%s'), (DBHMT_SHAREDOBJECTCLOSE), Task closed shared object '%s'\n",currentTask,currentTask->tc_Node.ln_Name,amigaos_library_id (dbgmsg->message.library));
+ 			break;
+ 		}
+ 		default:
+-- 
+2.53.0
+

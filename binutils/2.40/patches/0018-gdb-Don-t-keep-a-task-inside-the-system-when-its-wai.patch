@@ -1,0 +1,839 @@
+From c2e6248c16d1659f89da8c2f07cf1fd5f5a3db64 Mon Sep 17 00:00:00 2001
+From: derfsss <45050602+derfsss@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:08:09 +0000
+Subject: [PATCH 18/20] gdb: Don't keep a task inside the system when its wait
+ is over
+
+When the program stops, GDB holds its other tasks. A task that waits
+inside the system was held where it was. If it stood in the queue of a
+semaphore, exec gives it the semaphore when the owner releases it, and
+the held task keeps it until the program runs again. With a semaphore of
+DOS the whole machine waits behind it, GDB included.
+
+Patch 0018 for binutils 2.40:
+
+- Each task that is held inside the system gets a trap where it returns
+  into the program. GDB doesn't see these traps in memory.
+- A small task of GDB's own lets a held task run on when the signal it
+  waits for has come. The task leaves the system and stops at its trap.
+  A task with no way back into the program, such as a thread that is
+  ending, runs on too. This task of GDB's is made before the program
+  starts: making it later needs memory from the system, and a held task
+  can have the lock for that.
+- A new process of the program waits, while the program is stopped, at
+  an entry code that GDB gives it, before it enters the program.
+- GDB reads the registers of a task that has moved again.
+- The place where a task returns into the program is also found when the
+  system has given the task another stack, as RunCommand() does.
+  That search reads only ordinary memory, nothing that can be a
+  device's registers.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LyMuQHYR97KM6czJJAUNRy
+---
+ gdb/ppc-amigaos-nat.c | 629 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 629 insertions(+)
+
+diff --git a/gdb/ppc-amigaos-nat.c b/gdb/ppc-amigaos-nat.c
+index df7f9623..7351b9b8 100644
+--- a/gdb/ppc-amigaos-nat.c
++++ b/gdb/ppc-amigaos-nat.c
+@@ -53,6 +53,7 @@
+ #include <dos/dos.h>
+ #include <dos/dostags.h>
+ #include <dos/dosextens.h>
++#include <devices/timer.h>
+ 
+ 
+ struct regcache_map_entry ppc_amigaos_vrregmap[] =
+@@ -94,7 +95,163 @@ struct amigaos_debug_hook_data
+     struct Task			*volatile trapped[MAX_TASKS];
+     struct Task			*debugger_task;
+     struct MsgPort		*debugger_port;
++
++    /* A new process of the program comes through amigaos_child_gate () before
++       it enters its code.  While the program is stopped it waits there.  What
++       the process had as its entry code, by its place in tasks[]; and the
++       processes that wait at the gate.  */
++    volatile int32		stopped;
++    VOID				(*entry_code[MAX_TASKS]) ();
++    int32				entry_data[MAX_TASKS];
++    struct Task			*volatile gate_waits[MAX_TASKS];
++};
++
++/* A task of the program that GDB holds while it waits inside the system must
++   not stay there when its wait is over.  If it stood in the queue of a
++   semaphore, exec has given it the semaphore by then: held, it keeps it, and
++   if it is one of DOS, GDB and everybody else wait behind it for ever.  GDB
++   can't look after that itself, it may be the one that waits.  So a small
++   task of GDB's does, while the program is stopped: it lets such a task run
++   on.  The task then comes to the trap that GDB has put where it returns into
++   the program (a "fence"), and the debug hook suspends it there.  A task with
++   no frame in the program (a new process, or one that ends) has no such
++   place: it is looked at again and again, and held when it is in the
++   program's code.
++
++   The guard calls nothing that can wait for a task of the program, except
++   the mutex of the task list, which the hook holds for a moment only.  */
++enum { FENCE_HELD, FENCE_LEFT, FENCE_ROAMS, FENCE_DONE };
++#define MAX_RANGES 64
++
++struct amigaos_guard_data
++{
++	struct Task *task;
++	volatile int32 on;			/* Set by GDB: the lists below are valid */
++	volatile int32 busy;		/* Set by the guard while it uses them */
++	volatile int32 quit;
++	volatile int32 gone;
++	volatile int32 ready;		/* Set by the guard: it has what it needs */
++	struct amigaos_debug_hook_data *hook_data;
++	int count;
++	struct Task *tasks[MAX_TASKS];
++	volatile int state[MAX_TASKS];
++	bool home[MAX_TASKS];		/* It has a fence */
++	bool waits[MAX_TASKS];		/* It was waiting when it was held */
++	bool seen[MAX_TASKS];		/* GDB has read its registers again */
++	int range_count;			/* The program's code */
++	uint32 range_lo[MAX_RANGES];
++	uint32 range_hi[MAX_RANGES];
+ };
++static struct amigaos_guard_data amigaos_guard;
++
++/* Returns whether a task without a fence is on its way.  */
++static bool
++amigaos_guard_pass (struct amigaos_guard_data *g)
++{
++	bool roaming = false;
++
++	for (int i = 0; i < g->count; i++)
++	{
++		struct Task *t = g->tasks[i];
++
++		if (g->state[i] == FENCE_HELD)
++		{
++			/* Still suspended by GDB, so it exists */
++			if (t->tc_State != TS_SUSPENDED)
++				continue;
++			if ((t->tc_SigRecvd & t->tc_SigWait) || (!g->home[i] && !g->waits[i]))
++			{
++				g->state[i] = g->home[i] ? FENCE_LEFT : FENCE_ROAMS;
++				IExec->DebugPrintF ("[GDB] guard: task %p is held inside the system and its wait is over: it runs on%s\n",t,g->home[i] ? " to its fence" : "");
++				IExec->RestartTask (t,0);
++			}
++		}
++		if (g->state[i] == FENCE_ROAMS)
++		{
++			bool listed = false;
++
++			/* It can end: the hook takes it off the list first, with the mutex */
++			IExec->MutexObtain (g->hook_data->tasks_mutex);
++			for (int k = 0; k < MAX_TASKS && !listed; k++)
++				listed = g->hook_data->tasks[k] == t;
++			if (!listed || t->tc_State == TS_SUSPENDED)
++				g->state[i] = FENCE_DONE;
++			else if (t->tc_State == TS_READY)
++			{
++				struct ExceptionContext context;
++				bool inside = false;
++
++				IExec->SuspendTask (t,0);
++				IDebug->ReadTaskContext (t,&context,RTCF_STATE);
++				for (int k = 0; k < g->range_count && !inside; k++)
++					inside = context.ip >= g->range_lo[k] && context.ip < g->range_hi[k];
++				if (inside)
++				{
++					g->state[i] = FENCE_DONE;
++					IExec->DebugPrintF ("[GDB] guard: task %p is in the program at %p: held there\n",t,(APTR)context.ip);
++				}
++				else
++					IExec->RestartTask (t,0);
++			}
++			IExec->MutexRelease (g->hook_data->tasks_mutex);
++			if (g->state[i] == FENCE_ROAMS)
++				roaming = true;
++		}
++	}
++
++	return roaming;
++}
++
++static void
++amigaos_guard_task (struct amigaos_guard_data *g)
++{
++	struct MsgPort *port = (struct MsgPort *)IExec->AllocSysObjectTags (ASOT_PORT,TAG_END);
++	struct TimeRequest *req = port ? (struct TimeRequest *)IExec->AllocSysObjectTags (ASOT_IOREQUEST,
++		ASOIOR_Size,sizeof (struct TimeRequest),ASOIOR_ReplyPort,port,TAG_END) : NULL;
++	bool open = req && !IExec->OpenDevice ("timer.device",UNIT_MICROHZ,(struct IORequest *)req,0);
++	int fast = 0;
++
++	if (open)
++	{
++		g->ready = 1;
++		__sync_synchronize ();
++		IExec->DebugPrintF ("[GDB] guard: ready\n");
++	}
++
++	while (open && !g->quit)
++	{
++		bool roaming = false;
++
++		g->busy = 1;
++		__sync_synchronize ();
++		if (g->on)
++			roaming = amigaos_guard_pass (g);
++		g->busy = 0;
++		__sync_synchronize ();
++
++		if (!g->on)
++		{
++			fast = 0;
++			IExec->Wait (SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_C);
++			continue;
++		}
++
++		/* A task without a fence can run the program's code until the next look */
++		req->Request.io_Command = TR_ADDREQUEST;
++		req->Time.Seconds = 0;
++		req->Time.Microseconds = roaming && fast++ < 250 ? 2000 : 20000;
++		IExec->DoIO ((struct IORequest *)req);
++	}
++
++	if (open)
++		IExec->CloseDevice ((struct IORequest *)req);
++	if (req)
++		IExec->FreeSysObject (ASOT_IOREQUEST,req);
++	if (port)
++		IExec->FreeSysObject (ASOT_PORT,port);
++	g->gone = 1;
++	__sync_synchronize ();
++}
+ 
+ /* The type of Message sent by IDebug->AddDebugHook () */
+ struct KernelDebugMessage
+@@ -108,6 +265,7 @@ struct KernelDebugMessage
+ };
+ 
+ static VOID amigaos_debug_suspend ( struct Hook *amigaos_debug_hook );
++static VOID amigaos_child_gate (class ppc_amigaos_nat_target *target);
+ /* The new process, once it waits to be started by GDB */
+ static struct Task * volatile amigaos_start_waits;
+ static VOID amigaos_debug_kill ( int32 return_code,struct debugger_message *dmsg );
+@@ -327,6 +485,92 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 	struct home homes[MAX_HOMES];
+ 	int home_count = 0;
+ 
++	/* The traps for the tasks that are held inside the system while the
++	   program is stopped, see amigaos_guard_data.  They are there from a stop
++	   until the program runs again.  GDB doesn't see them in memory, and what
++	   it writes there is kept for the time after: see xfer_partial ().  */
++	enum { MAX_FENCES = 64 };
++	struct fence
++	{
++		CORE_ADDR addr;
++		gdb_byte old[4];
++	};
++	struct fence fences[MAX_FENCES];
++	int fence_count = 0;
++
++	int fence_at (CORE_ADDR addr)
++	{
++		for (int i = 0; i < fence_count; i++)
++			if (fences[i].addr == addr)
++				return i;
++		return -1;
++	}
++
++	bool set_fence (CORE_ADDR addr)
++	{
++		gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++
++		if (fence_at (addr) >= 0)
++			return true;
++		if (fence_count >= MAX_FENCES || !code_is_open (addr,4))
++			return false;
++
++		memcpy (fences[fence_count].old,(void *)(uint32)addr,4);
++		fences[fence_count++].addr = addr;
++		write_code (addr,trap,4);
++
++		return true;
++	}
++
++	void clear_fences ()
++	{
++		while (fence_count)
++		{
++			fence_count--;
++			write_code (fences[fence_count].addr,fences[fence_count].old,4);
++		}
++	}
++
++	/* BUF has been read from ADDR: show what is there without the fences */
++	void hide_fences (gdb_byte *buf,CORE_ADDR addr,ULONGEST len)
++	{
++		for (int i = 0; i < fence_count; i++)
++			for (int k = 0; k < 4; k++)
++			{
++				CORE_ADDR a = fences[i].addr + k;
++
++				if (a >= addr && a < addr + len)
++					buf[a - addr] = fences[i].old[k];
++			}
++	}
++
++	/* BUF is to be written to ADDR: the fences stay, and get what was meant
++	   for their place */
++	void keep_fences (gdb_byte *buf,CORE_ADDR addr,ULONGEST len)
++	{
++		const gdb_byte trap[4] = { 0x7f, 0xe0, 0x00, 0x08 };
++
++		for (int i = 0; i < fence_count; i++)
++			for (int k = 0; k < 4; k++)
++			{
++				CORE_ADDR a = fences[i].addr + k;
++
++				if (a >= addr && a < addr + len)
++				{
++					fences[i].old[k] = buf[a - addr];
++					buf[a - addr] = trap[k];
++				}
++			}
++	}
++
++	void fence_all (struct Task *stopped);
++	void take_arrivals ();
++	void guard_off ();
++	void guard_start ();
++	void refresh_moved ();
++	int guard_slot (struct Task *task);
++	void open_gate ();
++
+ 	/* Tasks that have come to the trap of another one.  They stay as they are
+ 	   until the trap is gone.  */
+ 	struct Task *strays[MAX_TASKS];
+@@ -435,9 +679,62 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 				return frame[1] & ~3;
+ 		}
+ 
++		/* The system can have given it another stack, as RunCommand () does.
++		   The stack that it had is described by a StackSwapStruct that lies
++		   on that stack itself, and the code that changed the stack has the
++		   address of it in its frame, at the far end of the new one.  */
++		uint32 *top = (uint32 *)((uint32)task->tc_SPUpper & ~3);
++
++		for (uint32 *p = top - 128; p < top; p++)
++		{
++			if ((APTR)p < task->tc_SPLower || p < (uint32 *)context.gpr[1])
++				continue;
++
++			uint32 addr = *p, swap[3], f[2];
++
++			if (addr < 0x10000 || addr > 0xfffffff0 || (addr & 3) || ((APTR)addr >= task->tc_SPLower && (APTR)addr <= task->tc_SPUpper))
++				continue;
++			if (!read_words (addr,swap,3))
++				continue;
++			/* Lower bound, upper bound, stack pointer; and it lies in there */
++			if (!(swap[0] < swap[2] && swap[2] < swap[1] && swap[1] - swap[0] <= 0x4000000 && addr >= swap[0] && addr < swap[1]) || (swap[2] & 3))
++				continue;
++
++			uint32 at = swap[2];
++
++			for (int n = 0; n < 64 && read_words (at,f,2); n++)
++			{
++				if (f[0] <= at || f[0] < swap[0] || f[0] + 8 > swap[1] || (f[0] & 3))
++					break;
++				at = f[0];
++				if (!read_words (at,f,2))
++					break;
++				if (find_pc_section (f[1] & ~3))
++					return f[1] & ~3;
++			}
++		}
++
+ 		return 0;
+ 	}
+ 
++	/* Read COUNT words at ADDR, which can be anything.  */
++	bool read_words (uint32 addr,uint32 *buf,int count)
++	{
++		ULONGEST len = 0;
++
++		/* Not a device's registers: reading those can change them */
++		for (uint32 at = addr & ~4095; at < addr + count * 4; at += 4096)
++		{
++			ULONG attrs = IMMU->GetMemoryAttrs ((APTR)at,0);
++
++			if (attrs & (MEMATTRF_NOT_MAPPED | MEMATTRF_CACHEINHIBIT | MEMATTRF_GUARDED))
++				return false;
++		}
++
++		return xfer_partial (TARGET_OBJECT_MEMORY,NULL,(gdb_byte *)buf,NULL,addr,count * 4,&len) == TARGET_XFER_OK
++			&& len == (ULONGEST)count * 4;
++	}
++
+ 	int home_at (CORE_ADDR addr)
+ 	{
+ 		for (int i = 0; i < home_count; i++)
+@@ -582,6 +879,8 @@ class ppc_amigaos_nat_target : public inf_child_target
+ 		if (inferior_ptid == null_ptid)
+ 			return;
+ 
++		guard_off ();
++
+ 		struct Task *task = (struct Task *)inferior_ptid.pid ();
+ 
+ 		IExec->DebugPrintF( "[GDB] %s ( task: %p )\n",__func__,task );
+@@ -896,6 +1195,10 @@ ppc_amigaos_nat_target::stop_all_but (struct Task *task)
+ 	struct Task *done[MAX_TASKS];
+ 	int count = 0;
+ 
++	guard_off ();
++	amigaos_debug_hook_data.stopped = 1;
++	__sync_synchronize ();
++
+ 	/* Traps of our own for a step are void: something else has happened */
+ 	clear_homes ();
+ 
+@@ -942,6 +1245,232 @@ ppc_amigaos_nat_target::stop_all_but (struct Task *task)
+ 		if (!task_waits (next))
+ 			park (next);
+ 	}
++
++	fence_all (task);
++}
++
++/* All tasks are held.  Those that stand inside the system get their fence, and
++   the guard looks after them until guard_off ().  */
++void
++ppc_amigaos_nat_target::fence_all (struct Task *stopped)
++{
++	struct amigaos_guard_data *g = &amigaos_guard;
++	struct Task *list[MAX_TASKS + 1];
++	int n = 0;
++
++	/* Nothing from here to the guard's start may need what a held task can
++	   hold: no memory from the system, no DOS.  */
++	if (!main_alive || g->on || g->gone || !g->task || !g->ready)
++		return;
++
++	list[n++] = main_task ();
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < MAX_TASKS; i++)
++		if (amigaos_debug_hook_data.tasks[i])
++			list[n++] = amigaos_debug_hook_data.tasks[i];
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	g->count = 0;
++	for (int i = 0; i < n && g->count < MAX_TASKS; i++)
++	{
++		struct Task *task = list[i];
++
++		/* Not the task whose stop is reported: if it has crashed inside the
++		   system, it would do so again */
++		if (task == stopped || task_trapped (task) || task->tc_State != TS_SUSPENDED)
++			continue;
++
++		CORE_ADDR pc = task_pc (task);
++
++		if (!pc || find_pc_section (pc))
++			continue;
++
++		CORE_ADDR home = task_home (task);
++
++		/* The main task without a frame in the program is about to end */
++		if (home ? !set_fence (home) : i == 0)
++			continue;
++
++		g->tasks[g->count] = task;
++		g->home[g->count] = home != 0;
++		g->waits[g->count] = task_waits (task);
++		g->state[g->count] = FENCE_HELD;
++		g->seen[g->count] = false;
++		g->count++;
++	}
++
++	if (!g->count)
++		return;
++
++	/* The program's code, for the guard */
++	g->range_count = 0;
++	for (const code_page &p : code_pages)
++	{
++		if (g->range_count && g->range_hi[g->range_count - 1] == p.addr)
++			g->range_hi[g->range_count - 1] = p.addr + 4096;
++		else if (g->range_count < MAX_RANGES)
++		{
++			g->range_lo[g->range_count] = p.addr;
++			g->range_hi[g->range_count++] = p.addr + 4096;
++		}
++	}
++
++	g->on = 1;
++	__sync_synchronize ();
++	IExec->Signal (g->task,SIGBREAKF_CTRL_E);
++	IExec->DebugPrintF ("[GDB] fence_all: the guard looks after %ld held tasks\n",(long)g->count);
++}
++
++/* Before a task of the program is held anywhere: the guard is made and has
++   all that it needs.  Making it later would need memory from the system, and
++   a task held in there can have the lock for that.  */
++void
++ppc_amigaos_nat_target::guard_start ()
++{
++	struct amigaos_guard_data *g = &amigaos_guard;
++
++	if (g->task || g->gone)
++		return;
++
++	g->hook_data = &amigaos_debug_hook_data;
++	g->ready = 0;
++	g->task = IExec->CreateTaskTags ("GDB guard",10,(CONST_APTR)amigaos_guard_task,32768,AT_Param1,(uint32)g,TAG_END);
++	for (int i = 0; g->task && !g->ready && !g->gone && i < PROCESS_TIMEOUT; i++)
++		IDOS->Delay (1);
++}
++
++/* Take the stops of tasks that have come to a fence: they are held there now
++   like any other task in the program, and nobody is told.  */
++void
++ppc_amigaos_nat_target::take_arrivals ()
++{
++	struct debugger_message *keep[MAX_DEBUG_MESSAGES];
++	int n = 0;
++
++	while (struct debugger_message *message = (struct debugger_message *)IExec->GetMsg (amigaos_debug_hook_data.debugger_port))
++	{
++		struct Task *task = (struct Task *)message->process;
++
++		if (message->signal != (uint32)-1 && (enum gdb_signal)message->signal == GDB_SIGNAL_TRAP
++			&& task_trapped (task) && fence_at (task_pc (task)) >= 0)
++		{
++			IExec->DebugPrintF ("[GDB] task %p has come to its fence at %p\n",task,(APTR)task_pc (task));
++			free_message (message);
++			task_taken (task);
++		}
++		else if (n < MAX_DEBUG_MESSAGES)
++			keep[n++] = message;
++	}
++
++	for (int i = 0; i < n; i++)
++		IExec->PutMsg (amigaos_debug_hook_data.debugger_port,(struct Message *)keep[i]);
++}
++
++/* GDB is about to move the tasks itself: the guard stops, what it has let run
++   is held again, and the fences go.  */
++void
++ppc_amigaos_nat_target::guard_off ()
++{
++	struct amigaos_guard_data *g = &amigaos_guard;
++
++	if (!g->on && !fence_count)
++		return;
++
++	g->on = 0;
++	__sync_synchronize ();
++	for (int i = 0; g->busy && i < PROCESS_TIMEOUT; i++)
++		IDOS->Delay (1);
++
++	take_arrivals ();
++
++	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++	for (int i = 0; i < g->count; i++)
++	{
++		struct Task *task = g->tasks[i];
++		bool listed = task == main_task ();
++
++		if (g->state[i] != FENCE_LEFT && g->state[i] != FENCE_ROAMS)
++			continue;
++		for (int k = 0; k < MAX_TASKS && !listed; k++)
++			listed = amigaos_debug_hook_data.tasks[k] == task;
++		if (listed && !task_trapped (task) && task->tc_State != TS_SUSPENDED)
++			IExec->SuspendTask (task,0);
++	}
++	IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++	/* One that came to its fence just before */
++	take_arrivals ();
++
++	g->count = 0;
++	clear_fences ();
++}
++
++/* Where TASK is in the guard's list, or -1.  */
++int
++ppc_amigaos_nat_target::guard_slot (struct Task *task)
++{
++	struct amigaos_guard_data *g = &amigaos_guard;
++
++	for (int i = 0; i < g->count; i++)
++		if (g->tasks[i] == task)
++			return i;
++	return -1;
++}
++
++/* The guard has let tasks run on while the program is stopped.  What GDB has
++   read of their registers is of the place where they were.  This is called
++   where GDB starts something new with the threads and has no frame in use.  */
++void
++ppc_amigaos_nat_target::refresh_moved ()
++{
++	struct amigaos_guard_data *g = &amigaos_guard;
++	struct Task *main = main_task ();
++	bool changed = false;
++
++	if (!g->on)
++		return;
++
++	take_arrivals ();
++
++	for (int i = 0; i < g->count; i++)
++	{
++		if (g->state[i] == FENCE_HELD || g->seen[i])
++			continue;
++
++		struct Task *task = g->tasks[i];
++		bool listed = task == main;
++
++		IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
++		for (int k = 0; k < MAX_TASKS && !listed; k++)
++			listed = amigaos_debug_hook_data.tasks[k] == task;
++		/* Held again, or gone: that is final.  Else it is still on its way.  */
++		if (!listed || task->tc_State == TS_SUSPENDED)
++			g->seen[i] = true;
++		IExec->MutexRelease (amigaos_debug_hook_data.tasks_mutex);
++
++		registers_changed_ptid (this,ptid_t ((int)main,(long)task));
++		changed = true;
++	}
++
++	if (changed)
++		reinit_frame_cache ();
++}
++
++/* The program runs again: the new processes that wait at the gate go on.  */
++void
++ppc_amigaos_nat_target::open_gate ()
++{
++	amigaos_debug_hook_data.stopped = 0;
++	__sync_synchronize ();
++
++	for (int i = 0; i < MAX_TASKS; i++)
++	{
++		struct Task *task = amigaos_debug_hook_data.gate_waits[i];
++
++		/* Only what has been taken from the list gets the signal, see the gate */
++		if (task && __sync_bool_compare_and_swap (&amigaos_debug_hook_data.gate_waits[i],task,NULL))
++			IExec->Signal (task,SIGF_SINGLE);
++	}
+ }
+ 
+ /* TASK was running when it was suspended.  Inside a function of the system it
+@@ -1061,6 +1590,7 @@ void
+ ppc_amigaos_nat_target::release_tasks (bool end)
+ {
+ 	clear_homes ();
++	open_gate ();
+ 
+ 	IExec->MutexObtain (amigaos_debug_hook_data.tasks_mutex);
+ 	for (int i = 0; i < MAX_TASKS; i++)
+@@ -1138,6 +1668,7 @@ ppc_amigaos_nat_target::sync_threads ()
+ bool
+ ppc_amigaos_nat_target::thread_alive (ptid_t ptid)
+ {
++	refresh_moved ();
+ 	struct Task *task = ptid_task (ptid);
+ 
+ 	return task == main_task () ? main_alive : task_listed (task);
+@@ -1146,6 +1677,7 @@ ppc_amigaos_nat_target::thread_alive (ptid_t ptid)
+ void
+ ppc_amigaos_nat_target::update_thread_list ()
+ {
++	refresh_moved ();
+ 	sync_threads ();
+ }
+ 
+@@ -1271,6 +1803,8 @@ ppc_amigaos_nat_target::resume (ptid_t ptid,int step,enum gdb_signal signal)
+ {
+ 	IExec->DebugPrintF("[GDB] %s ( step: %d, gdb_signal: %d, pid: %p, lwp: %p )\n",__func__,step,signal,(APTR)ptid.pid (),(APTR)ptid.lwp ());
+ 
++	guard_off ();
++
+ 	/* Every task stands at a safe place now */
+ 	if (main_alive && (code_owner != main_task () || code_files != count_files ()))
+ 		open_code ();
+@@ -1279,6 +1813,7 @@ ppc_amigaos_nat_target::resume (ptid_t ptid,int step,enum gdb_signal signal)
+ 	{
+ 		resumed_only = NULL;
+ 		restart_all ();
++		open_gate ();
+ 	}
+ 	else
+ 	{
+@@ -1507,6 +2042,10 @@ ppc_amigaos_nat_target::fetch_registers (struct regcache *regcache, int regno)
+ 
+ 	IExec->DebugPrintF("[GDB] %s ( regcache: %p, regno: %d (%s), task: %p)\n",__func__,regcache,regno,gdbarch_register_name( gdbarch,regno ),task);
+ 
++	/* The guard has let it run, and it has ended since */
++	if (guard_slot (task) >= 0 && amigaos_guard.state[guard_slot (task)] != FENCE_HELD && task != main_task () && !task_listed (task))
++		error (_("Task %p has ended"),task);
++
+ 	struct ExceptionContext context;
+ 	IDebug->ReadTaskContext( task,&context,RTCF_INFO | RTCF_SPECIAL | RTCF_STATE | RTCF_GENERAL | RTCF_FPU | RTCF_VECTOR );
+ 
+@@ -1593,6 +2132,11 @@ ppc_amigaos_nat_target::store_registers (struct regcache *regcache, int regno)
+ 	IExec->DebugPrintF("[GDB] %s ( regcache: %p, regno: %d (%s), task: %p)\n",
+ 		__func__, regcache, regno, gdbarch_register_name (gdbarch, regno), task);
+ 
++	/* What GDB has is of the place where it was held */
++	int slot = guard_slot (task);
++	if (slot >= 0 && amigaos_guard.state[slot] != FENCE_HELD && !amigaos_guard.seen[slot])
++		error (_("Task %p has left the place inside the system where it was held: its registers can't be changed (\"info threads\" reads them again)"),task);
++
+ 	/* Read current context so we only modify the requested register(s) */
+ 	struct ExceptionContext context;
+ 	uint32 read_flags = RTCF_INFO | RTCF_SPECIAL | RTCF_STATE | RTCF_GENERAL | RTCF_FPU;
+@@ -1708,7 +2252,17 @@ ppc_amigaos_nat_target::xfer_partial (enum target_object object,const char *anne
+ 				if (code_is_open (offset,len))
+ 				{
+ 					if (readbuf)
++					{
+ 						memcpy (readbuf,(void *)(uint32)offset,len);
++						hide_fences (readbuf,offset,len);
++					}
++					else if (fence_count)
++					{
++						std::vector<gdb_byte> copy (writebuf,writebuf + len);
++
++						keep_fences (copy.data (),offset,len);
++						write_code (offset,copy.data (),len);
++					}
+ 					else
+ 						write_code (offset,writebuf,len);
+ 					*xfered_len = len;
+@@ -2167,6 +2721,7 @@ ppc_amigaos_nat_target::end_process ()
+ 	struct Task *task = (struct Task *)amigaos_debug_hook_data.current_process;
+ 	struct debugger_message *message = NULL;
+ 
++	guard_off ();
+ 	inferior_abort = true;
+ 	end_fault = 0;
+ 
+@@ -2269,6 +2824,7 @@ ppc_amigaos_nat_target::detach (inferior *inf, int from_tty)
+ 	struct Task *task = (struct Task *)inf->pid;
+ 
+ 	target_announce_detach (from_tty);
++	guard_off ();
+ 
+ 	/* It ends without us now, but we have to wait for that when GDB quits */
+ 	if (amigaos_death_message)
+@@ -2315,6 +2871,8 @@ ppc_amigaos_nat_target::attach (const char *args, int from_tty)
+ 	if (!task)
+ 		error ("Cannot find task '%s'", args);
+ 
++	guard_start ();
++
+ 	/* Suspend the task before installing the debug hook */
+ 	IExec->SuspendTask (task, 0);
+ 
+@@ -2544,6 +3102,8 @@ void ppc_amigaos_nat_target::create_inferior (const char *exec_file,const std::s
+ 		error ("No current inferior present" );
+ 	}
+ 
++	guard_start ();
++
+ 	/* If no exec file handed to us, get it from the exec-file command -- with
+ 	 a good, common error message if none is specified.  */
+ 	if (exec_file == 0)
+@@ -2697,6 +3257,19 @@ amigaos_exit ()
+ 	if (the_ppc_amigaos_nat_target.amigaos_death_message)
+ 		the_ppc_amigaos_nat_target.end_process ();
+ 
++	/* Its code is ours */
++	the_ppc_amigaos_nat_target.guard_off ();
++	if (amigaos_guard.task)
++	{
++		amigaos_guard.quit = 1;
++		__sync_synchronize ();
++		IExec->Signal (amigaos_guard.task,SIGBREAKF_CTRL_C);
++		while (!amigaos_guard.gone)
++			IDOS->Delay (1);
++		IDOS->Delay (2);
++		amigaos_guard.task = NULL;
++	}
++
+ 	gdb::thread_pool::g_thread_pool->set_thread_count (0);
+ 
+ 	if (dos_has_child_exit ())
+@@ -2756,6 +3329,50 @@ VOID amigaos_debug_suspend( struct Hook *amigaos_debug_hook )
+ 	IExec->DebugPrintF("[GDB] %s inferiorer %p started by gdb\n",__func__,current);
+ }
+ 
++/* The entry code of every other process of the program: DOS calls it in the
++   new process before the process enters its code.  While the program is
++   stopped the process waits here, where it owns nothing of the system.  It is
++   not suspended for good there: GDB couldn't hold it at any later place
++   before the program's code, because nothing tells where that begins.  */
++VOID amigaos_child_gate (class ppc_amigaos_nat_target *target)
++{
++	struct amigaos_debug_hook_data *data = &target->amigaos_debug_hook_data;
++	struct Task *current = IExec->FindTask (NULL);
++	VOID (*code) () = NULL;
++	int32 arg = 0;
++	int slot = -1;
++
++	IExec->MutexObtain (data->tasks_mutex);
++	for (int i = 0; i < MAX_TASKS && slot < 0; i++)
++		if (data->tasks[i] == current)
++			slot = i;
++	if (slot >= 0)
++	{
++		code = data->entry_code[slot];
++		arg = data->entry_data[slot];
++	}
++	IExec->MutexRelease (data->tasks_mutex);
++
++	while (slot >= 0 && data->stopped)
++	{
++		IExec->DebugPrintF ("[GDB] %s process %p waits at the gate: the program is stopped\n",__func__,current);
++		data->gate_waits[slot] = current;
++		__sync_synchronize ();
++		for (;;)
++		{
++			/* Nobody has taken it from the list: no signal is on its way */
++			if (!data->stopped && __sync_bool_compare_and_swap (&data->gate_waits[slot],current,NULL))
++				break;
++			IExec->Wait (SIGF_SINGLE);
++			if (data->gate_waits[slot] != current)
++				break;
++		}
++	}
++
++	if (code)
++		((VOID (*) (int32))code) (arg);
++}
++
+ /* Ask the child processes of process PARENT to end.  */
+ static int32
+ amigaos_break_child (struct Hook *hook,APTR parent,struct Process *process)
+@@ -2824,7 +3441,19 @@ ULONG amigaos_debug_callback (struct Hook *hook, struct Task *currentTask,struct
+ 						slot = i;
+ 				}
+ 				if (slot >= 0)
++				{
+ 					data->tasks[slot] = currentTask;
++					data->entry_code[slot] = NULL;
++					if (currentTask->tc_Node.ln_Type == NT_PROCESS)
++					{
++						struct Process *process = (struct Process *)currentTask;
++
++						data->entry_code[slot] = process->pr_EntryCode;
++						data->entry_data[slot] = process->pr_EntryData;
++						process->pr_EntryCode = (VOID (*)())amigaos_child_gate;
++						process->pr_EntryData = (int32)ppc_amigaos_nat_target;
++					}
++				}
+ 				IExec->MutexRelease (data->tasks_mutex);
+ 
+ 				break;
+-- 
+2.53.0
+
